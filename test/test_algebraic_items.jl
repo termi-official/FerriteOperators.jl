@@ -202,6 +202,26 @@ else
                 NonlinearMultiDomainIntegrator(Dict("everything" => sub, "other" => sub)), dh)
         end
 
+        @testset "composition forwards the algebraic declaration" begin
+            silent  = DeclaredAlgebraicItems(Vector{Int}[])
+            wrapped = NonlinearCompositeIntegrator(m, silent)
+
+            @test algebraic_items(wrapped, dh) == algebraic_items(m, dh)
+            @test setup_algebraic_cache(wrapped, dh) isa ReservoirItemCache
+            @test_throws ArgumentError setup_algebraic_cache(NonlinearCompositeIntegrator(silent, silent), dh)
+
+            op = setup_operator(sequential_strategy(spec), wrapped, dh)
+            r  = zeros(n)
+            update_linearization!(op, r, u, θ)
+            @test op.J ≈ Kref
+            @test r ≈ rref
+
+            # One declaration covers the whole DofHandler, so two declaring
+            # inners have no merge rule and are rejected.
+            @test_throws ArgumentError algebraic_items(
+                NonlinearCompositeIntegrator(m, DeclaredAlgebraicItems([[1, 2]])), dh)
+        end
+
         @testset "AffineRate slots reconstruct over the item's dofs" begin
             # The 0D rows READ the rate slot here, so the reconstruction is
             # visible in the residual and not only in a workspace buffer.

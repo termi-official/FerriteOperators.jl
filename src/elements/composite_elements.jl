@@ -442,6 +442,39 @@ function setup_facet_item_cache(integrator::AnyCompositeIntegrator, sdh::SubDofH
     return CompositeFacetItemCache(caches, map(sub -> Set{FacetIndex}(facet_items(sub, sdh)), declaring))
 end
 
+"""
+    algebraic_items(integrator::AnyCompositeIntegrator, dh)
+    setup_algebraic_cache(integrator::AnyCompositeIntegrator, dh)
+
+A composite's algebraic declaration is the declaration of the one
+sub-integrator that makes one. The single-declaration model
+([`algebraic_items`](@ref)) has no rule for merging two declarations, so
+several declaring sub-integrators are rejected rather than silently merged or
+silently dropped.
+"""
+function algebraic_items(integrator::AnyCompositeIntegrator, dh::AbstractDofHandler)
+    sub = _algebraic_subintegrator(integrator, dh)
+    return sub === nothing ? () : algebraic_items(sub, dh)
+end
+
+function setup_algebraic_cache(integrator::AnyCompositeIntegrator, dh::AbstractDofHandler)
+    sub = _algebraic_subintegrator(integrator, dh)
+    sub === nothing && throw(ArgumentError(
+        "No sub-integrator of $(nameof(typeof(integrator))) declares `algebraic_items`, " *
+        "so there is no algebraic cache to build."))
+    return setup_algebraic_cache(sub, dh)
+end
+
+function _algebraic_subintegrator(integrator::AnyCompositeIntegrator, dh)
+    declaring = filter(sub -> !isempty(algebraic_items(sub, dh)), integrator.subintegrators)
+    isempty(declaring) && return nothing
+    length(declaring) == 1 || throw(ArgumentError(
+        "The sub-integrators $(map(typeof, declaring)) of $(nameof(typeof(integrator))) each " *
+        "declare `algebraic_items`. The declaration covers the whole DofHandler, so a composite " *
+        "carries at most one: merge them into a single declaration on one sub-integrator."))
+    return only(declaring)
+end
+
 flatten_subintegrators(::Tuple{}) = ()
 flatten_subintegrators(subintegrators::Tuple) =
     (_flatten_head(first(subintegrators))..., flatten_subintegrators(Base.tail(subintegrators))...)
