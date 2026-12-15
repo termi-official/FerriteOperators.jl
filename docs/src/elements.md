@@ -818,6 +818,12 @@ assembled by both. Inners declaring nothing contribute to neither the
 declaration nor the cache, so an all-silent composite keeps the additive `()`
 default and a single declaring inner's cache is returned unwrapped.
 
+Algebraic items do not merge: a composite's [`algebraic_items`](@ref) and
+algebraic cache are those of the one inner declaring any. A second declaring
+inner is an `ArgumentError` at setup — one cache serves every algebraic item,
+and there is no composite algebraic cache — as is an algebraic cache carrying
+condensed internal state.
+
 [`CompositeVolumetricElementCache`](@ref) and
 [`CompositeFacetItemCache`](@ref) are the caches these integrators build, and
 remain available for hand-built compositions.
@@ -831,7 +837,9 @@ supported.
 different physics per subdomain. A name claims the subdomain whose cells lie
 in that cellset, and it resolves everything that subdomain declares — its
 element cache, its facet items and their surface cache, its global dofs;
-facetset names take no part in routing. Resolution runs once
+facetset names take no part in routing. Algebraic items are declared over the
+whole `DofHandler` and so are not routed: at most one of the integrators may
+declare any. Resolution runs once
 per operator setup; an unclaimed subdomain, an ambiguous claim, or a declared
 name claiming nothing is an `ArgumentError` there, never a silently empty
 contribution. It samples each subdomain's first cell, so the requirement that

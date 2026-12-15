@@ -60,6 +60,18 @@ else
         return (; op, dh, states = condensed_states(u, zeros(unknown_size(op))))
     end
 
+    @testset "A composite rejects a condensed algebraic inner" begin
+        grid = generate_grid(Quadrilateral, (2, 2))
+        dh = DofHandler(grid)
+        add!(dh, :u, Lagrange{RefQuadrilateral, 1}())
+        add!(dh, :p1, AlgebraicVariable())
+        close!(dh)
+        cells = PlainPoissonIntegrator(QuadratureRuleCollection(2), :u)
+        probe = ProbeItemIntegrator(cells, ProbeItemCache())
+        @test_throws "Composing condensed algebraic items" setup_operator(
+            sequential_strategy(), NonlinearCompositeIntegrator(probe, cells), dh; slots = (:u, :q, :qprev))
+    end
+
     @testset "Condensed algebraic item alone" begin
         strategy = sequential_strategy()
         qrc      = QuadratureRuleCollection(2)

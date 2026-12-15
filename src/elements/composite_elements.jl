@@ -446,11 +446,11 @@ end
     algebraic_items(integrator::AnyCompositeIntegrator, dh)
     setup_algebraic_cache(integrator::AnyCompositeIntegrator, dh)
 
-A composite's algebraic declaration is the declaration of the one
-sub-integrator that makes one. The single-declaration model
-([`algebraic_items`](@ref)) has no rule for merging two declarations, so
-several declaring sub-integrators are rejected rather than silently merged or
-silently dropped.
+A composite's algebraic declaration and cache are those of the one
+sub-integrator declaring [`algebraic_items`](@ref). Several declaring
+sub-integrators are an `ArgumentError`: one cache serves every algebraic item,
+and there is no composite algebraic cache. So is a cache carrying condensed
+internal state, as for the composite's cell caches.
 """
 function algebraic_items(integrator::AnyCompositeIntegrator, dh::AbstractDofHandler)
     sub = _algebraic_subintegrator(integrator, dh)
@@ -462,16 +462,24 @@ function setup_algebraic_cache(integrator::AnyCompositeIntegrator, dh::AbstractD
     sub === nothing && throw(ArgumentError(
         "No sub-integrator of $(nameof(typeof(integrator))) declares `algebraic_items`, " *
         "so there is no algebraic cache to build."))
-    return setup_algebraic_cache(sub, dh)
+    cache = setup_algebraic_cache(sub, dh)
+    has_internal_state(typeof(cache)) && throw(ArgumentError(
+        "Composing condensed algebraic items is not supported yet, but $(nameof(typeof(cache))) " *
+        "carries condensed internal state. The internal variable handler keys on the outer " *
+        "integrator, so `get_number_of_internal_dofs_per_algebraic_item` would be asked of the " *
+        "composite instead of $(nameof(typeof(sub))). Assemble the condensed term as its own operator."))
+    return cache
 end
 
 function _algebraic_subintegrator(integrator::AnyCompositeIntegrator, dh)
     declaring = filter(sub -> !isempty(algebraic_items(sub, dh)), integrator.subintegrators)
     isempty(declaring) && return nothing
     length(declaring) == 1 || throw(ArgumentError(
-        "The sub-integrators $(map(typeof, declaring)) of $(nameof(typeof(integrator))) each " *
-        "declare `algebraic_items`. The declaration covers the whole DofHandler, so a composite " *
-        "carries at most one: merge them into a single declaration on one sub-integrator."))
+        "The sub-integrators $(map(sub -> nameof(typeof(sub)), declaring)) of " *
+        "$(nameof(typeof(integrator))) each declare `algebraic_items`. One cache serves every " *
+        "algebraic item and there is no composite algebraic cache, so a composite carries at " *
+        "most one declaring sub-integrator: merge them into a single declaration, or assemble " *
+        "the terms as separate operators."))
     return only(declaring)
 end
 
