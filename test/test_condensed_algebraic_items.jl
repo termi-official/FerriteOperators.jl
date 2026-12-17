@@ -26,8 +26,6 @@ else
     FerriteOperators.duplicate_for_device(device, c::ProbeItemCache) = c
     FerriteOperators.has_internal_state(::Type{ProbeItemCache}) = true
     FerriteOperators.internal_state_insensitive(::Type{ProbeItemCache}, kind) = true
-    FerriteOperators.get_number_of_internal_dofs_per_algebraic_item(m, ::ProbeItemCache, items) =
-        fill(1, length(items))
     function FerriteOperators.assemble_algebraic!(req::ResidualRequest, ::ProbeItemCache, args::AlgebraicArgs)
         req.r[1] += args.states.u[1] - args.states.q[1]
         return nothing
@@ -47,6 +45,10 @@ else
     FerriteOperators.algebraic_items(::ProbeItemIntegrator, dh::DofHandler) =
         [[only(algebraic_dofs(dh, :p1))]]
     FerriteOperators.setup_algebraic_cache(m::ProbeItemIntegrator, dh::DofHandler) = m.cache
+    # Annotated on the integrator: asked of any other one, the hook has no
+    # method and the item would own no internal dofs.
+    FerriteOperators.get_number_of_internal_dofs_per_algebraic_item(::ProbeItemIntegrator, ::ProbeItemCache, items) =
+        fill(1, length(items))
 
     function probe_item_testbed(strategy, cell_integrator, cache)
         grid = generate_grid(Quadrilateral, (2, 2))
@@ -60,16 +62,36 @@ else
         return (; op, dh, states = condensed_states(u, zeros(unknown_size(op))))
     end
 
-    @testset "A composite rejects a condensed algebraic inner" begin
+    @testset "A condensed algebraic term in a composite" begin
         grid = generate_grid(Quadrilateral, (2, 2))
         dh = DofHandler(grid)
         add!(dh, :u, Lagrange{RefQuadrilateral, 1}())
         add!(dh, :p1, AlgebraicVariable())
         close!(dh)
-        cells = PlainPoissonIntegrator(QuadratureRuleCollection(2), :u)
-        probe = ProbeItemIntegrator(cells, ProbeItemCache())
-        @test_throws "Composing condensed algebraic items" setup_operator(
-            sequential_strategy(), NonlinearCompositeIntegrator(probe, cells), dh; slots = (:u, :q, :qprev))
+        probe = ProbeItemIntegrator(PlainPoissonIntegrator(QuadratureRuleCollection(2), :u), ProbeItemCache())
+        strategy = sequential_strategy()
+        slots = (:u, :q, :qprev)
+
+        # The operator's only algebraic term may be condensed: its internal
+        # block is laid out as it is outside the composite.
+        alone = setup_operator(strategy, probe, dh; slots)
+        whole = setup_operator(strategy, NonlinearCompositeIntegrator(probe), dh; slots)
+        @test unknown_size(whole) == unknown_size(alone) == ndofs(dh) + 1
+        u      = 0.4 .* ones(unknown_size(alone))
+        states = condensed_states(u, zero(u))
+        ctx    = TimeIntegrationContext(0.0, 0.5, 0.5)
+        function residual(op)
+            condense_internal!(op, states, nothing, ctx)
+            r = zeros(residual_size(op))
+            evaluate!(op, r, states, nothing, ctx)
+            return r
+        end
+        @test residual(whole) ≈ residual(alone)
+
+        # The item block is keyed by the item index of one declaration.
+        rows = LumpedRowsIntegrator([[:p1]], 0.3)
+        @test_throws "several algebraic terms" setup_operator(
+            strategy, NonlinearCompositeIntegrator(probe, rows), dh; slots)
     end
 
     @testset "Condensed algebraic item alone" begin

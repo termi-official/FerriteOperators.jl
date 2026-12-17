@@ -348,9 +348,15 @@ function resolve_algebraic_items(declared, ndofs_total::Int)
     return items
 end
 
-# Uniform-count validation + the `nitems+1` cumsum, mirroring
-# `_cell_internal_offsets`'s shape but over the item declaration.
-function _algebraic_item_offsets(integrator, cache, items)
+# The item block of the `InternalVariableHandler`, `nothing` where no algebraic
+# cache declares internal dofs: uniform-count validation + the `nitems+1`
+# cumsum, mirroring `_cell_internal_offsets`'s shape but over the item
+# declaration. A condensed cache is the only term's (`resolve_algebraic_domains`).
+function _algebraic_item_offsets(algebraic_domains)
+    length(algebraic_domains) == 1 || return nothing
+    (; integrator, cache, items) = only(algebraic_domains)
+    _declares_internal_dofs(get_number_of_internal_dofs_per_algebraic_item, integrator, cache, items) ||
+        return nothing
     counts = collect(Int, get_number_of_internal_dofs_per_algebraic_item(integrator, cache, items))
     length(counts) == length(items) || throw(ArgumentError(
         "get_number_of_internal_dofs_per_algebraic_item returned $(length(counts)) counts for " *
@@ -367,46 +373,58 @@ function _algebraic_item_offsets(integrator, cache, items)
 end
 
 """
-    resolve_algebraic_domain(integrator, dh, declared_kinds) -> (cache, items) or `nothing`
+    resolve_algebraic_domains(integrator, dh, declared_kinds) -> Vector of (; integrator, cache, items)
 
-The [`algebraic_items`](@ref) declaration resolved and validated once, before
-[`setup_internal_variable_handler`](@ref) or any decoration: `nothing` where
-the integrator declares no items, otherwise the raw cache
-[`setup_algebraic_cache`](@ref) built and the resolved item dof vectors — what
+The [`algebraic_terms`](@ref) of `integrator` resolved and validated once,
+before [`setup_internal_variable_handler`](@ref) or any decoration: per term
+the declaring integrator, the raw cache [`setup_algebraic_cache`](@ref) built
+and the resolved item dof vectors — what
 [`setup_internal_variable_handler`](@ref) needs to size a condensed algebraic
 cache's item block, and what the [`AlgebraicItemFamily`](@ref)'s
-[`setup_family_caches`](@ref) method needs to finish the domain. It rides
-`shared.algebraic_domain` from there.
+[`setup_family_caches`](@ref) method needs to finish the domains. It rides
+`shared.algebraic_domains` from there.
+
+A cache carrying condensed internal state must be the operator's only algebraic
+term: the item block of the [`InternalVariableHandler`](@ref) is keyed by the
+item index of one declaration.
 """
-function resolve_algebraic_domain(integrator, dh, declared_kinds)
-    declared = algebraic_items(integrator, dh)
-    isempty(declared) && return nothing
-    items = resolve_algebraic_items(declared, ndofs(dh))
-    cache = setup_algebraic_cache(integrator, dh)
-    validate_algebraic_cache(cache, declared_kinds)
-    return (cache, items)
+function resolve_algebraic_domains(integrator, dh, declared_kinds)
+    domains = map(collect(algebraic_terms(integrator, dh))) do term
+        items = resolve_algebraic_items(algebraic_items(term, dh), ndofs(dh))
+        cache = setup_algebraic_cache(term, dh)
+        validate_algebraic_cache(cache, declared_kinds)
+        (; integrator = term, cache, items)
+    end
+    condensed = [nameof(typeof(d.cache)) for d in domains if _declares_internal_dofs(
+        get_number_of_internal_dofs_per_algebraic_item, d.integrator, d.cache, d.items)]
+    (length(domains) > 1 && !isempty(condensed)) && throw(ArgumentError(
+        "$(condensed) carries condensed internal state in an operator with several algebraic " *
+        "terms. The internal dofs of algebraic items are laid out by the item index of ONE " *
+        "`algebraic_items` declaration, so a condensed algebraic term has to be the operator's " *
+        "only one. Assemble it as its own operator."))
+    return domains
 end
 
 # The ALGEBRAIC ITEM family's [`setup_family_caches`](@ref) method, finishing
-# what [`resolve_algebraic_domain`](@ref) resolved before the
-# `InternalVariableHandler` was built: decorate the cache, derive the partition,
-# build the shared [`AlgebraicWorkspace`](@ref). It serves the whole handler
-# with ONE cache rather than one per subdomain, and
-# `shared.algebraic_domain === nothing` is how it declines.
+# what [`resolve_algebraic_domains`](@ref) resolved before the
+# `InternalVariableHandler` was built: per term, decorate the cache, derive the
+# partition, build the shared [`AlgebraicWorkspace`](@ref). Each term serves the
+# whole handler with ONE cache rather than one per subdomain.
 function setup_family_caches(::AlgebraicItemFamily, strategy, integrator, dh, shared)
-    algebraic_domain = shared.algebraic_domain
-    algebraic_domain === nothing && return SubdomainCache[]
-    cache, items = algebraic_domain
-    slots, ad_backend, ivh = shared.slots, shared.ad_backend, shared.ivh
-    needs_sensitivity = shared.needs_sensitivity
+    (; slots, ad_backend, ivh, needs_sensitivity) = shared
     device = strategy.device
-    # An algebraic item has no values object to elect from, so the cache's own
-    # [`element_value_type`](@ref) — `Float64` unless it declares otherwise —
-    # is the scalar its local system carries, exactly as for a cell cache.
-    T      = element_value_type(cache)
-    resolved  = needs_sensitivity ? decorate_algebraic_cache(cache, length(first(items)), ad_backend, T) : cache
-    partition = compute_partition(strategy, AlgebraicItems(items))
-    ws = create_algebraic_workspace(resolved, items, slots, T, ivh; needs_sensitivity)
-    dc = setup_device_instances(device, ws, n_workers(device, partition))
-    return [SubdomainCache(AlgebraicDomain(resolved, items), dc, partition)]
+    caches = SubdomainCache[]
+    for domain in shared.algebraic_domains
+        (; cache, items) = domain
+        # An algebraic item has no values object to elect from, so the cache's own
+        # [`element_value_type`](@ref) — `Float64` unless it declares otherwise —
+        # is the scalar its local system carries, exactly as for a cell cache.
+        T         = element_value_type(cache)
+        resolved  = needs_sensitivity ? decorate_algebraic_cache(cache, length(first(items)), ad_backend, T) : cache
+        partition = compute_partition(strategy, AlgebraicItems(items))
+        ws = create_algebraic_workspace(resolved, items, slots, T, ivh; needs_sensitivity)
+        dc = setup_device_instances(device, ws, n_workers(device, partition))
+        push!(caches, SubdomainCache(AlgebraicDomain(resolved, items), dc, partition))
+    end
+    return caches
 end

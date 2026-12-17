@@ -300,7 +300,6 @@ FerriteOperators.provides_analytic(::Type{AnalyticProbeCache}, ::ParameterJacobi
     @testset "loud rejections" begin
         D = SimpleBilinearDiffusionIntegrator(1.0, qrc, :u)
         L = SimpleLinearIntegrator(1.0, qrc, :u)
-        visco = SimpleCondensedLinearViscoelasticity(MaxwellParameters(), qrc, :u, :εᵛ)
 
         @test_throws ArgumentError BilinearCompositeIntegrator(())
         @test_throws ArgumentError NonlinearCompositeIntegrator(())
@@ -308,7 +307,6 @@ FerriteOperators.provides_analytic(::Type{AnalyticProbeCache}, ::ParameterJacobi
         @test_throws ArgumentError BilinearCompositeIntegrator(D, L)   # linear sink in bilinear
         @test_throws ArgumentError LinearCompositeIntegrator(L, D)     # bilinear sink in linear
         @test_throws ArgumentError NonlinearCompositeIntegrator(D, L)  # linear sink in nonlinear
-        @test_throws ArgumentError NonlinearCompositeIntegrator(D, visco)  # condensed inner
 
         # A bilinear inner in a nonlinear composite is legitimate.
         @test NonlinearCompositeIntegrator(D, D) isa AbstractNonlinearIntegrator
@@ -410,6 +408,23 @@ FerriteOperators.setup_element_cache(::AnnotatedHookIntegrator, ::SubDofHandler)
 FerriteOperators.get_number_of_internal_dofs_per_element(
     ::AnnotatedHookIntegrator, ::AnnotatedHookCache, sdh::SubDofHandler) = [2 for _ in sdh.cellset]
 
+# A boundary term whose author wrote no `setup_element_cache`.
+struct ForgottenCellCacheIntegrator <: AbstractNonlinearIntegrator
+    facetset::Set{FacetIndex}
+end
+FerriteOperators.facet_items(m::ForgottenCellCacheIntegrator, ::SubDofHandler) = m.facetset
+FerriteOperators.setup_facet_item_cache(m::ForgottenCellCacheIntegrator, sdh::SubDofHandler) =
+    FerriteOperators.setup_facet_item_cache(TractionFacetProbe(:u, m.facetset), sdh)
+
+# The engine's two-argument method beside methods of another arity on the same
+# type, one of them through a `Union`.
+struct SeveralArityIntegrator <: AbstractNonlinearIntegrator end
+struct OtherArityIntegrator end
+FerriteOperators.setup_element_cache(::SeveralArityIntegrator, ::SubDofHandler) = EmptyVolumetricElementCache()
+FerriteOperators.setup_element_cache(::SeveralArityIntegrator, qr, ::SubDofHandler) = error("not the engine's call")
+FerriteOperators.setup_element_cache(::Union{SeveralArityIntegrator, OtherArityIntegrator}, qr, ip, ::SubDofHandler) =
+    error("not the engine's call")
+
 @testset "An annotated internal-dof hook gets its internal block" begin
     grid = generate_grid(Hexahedron, (2, 1, 1))
     dh = DofHandler(grid)
@@ -422,5 +437,31 @@ FerriteOperators.get_number_of_internal_dofs_per_element(
     @test ndofs(ivh) == 2 * getncells(grid)
     @test internal_variable_range(ivh, 1) == (ndofs(dh) + 1):(ndofs(dh) + 2)
     @test unknown_size(op) == ndofs(dh) + 2 * getncells(grid)
+
+    # Wrapped, the hook is asked of the integrator that built the cell cache
+    # and not of the wrapper, which it has no method for.
+    addcellset!(grid, "all", Set(1:getncells(grid)))
+    routed   = NonlinearMultiDomainIntegrator(Dict("all" => AnnotatedHookIntegrator()))
+    traction = TractionFacetProbe(:u, Set(getfacetset(grid, "right")))
+    composed = NonlinearCompositeIntegrator(AnnotatedHookIntegrator(), traction)
+    for wrapped in (routed, composed, NonlinearCompositeIntegrator(routed, traction),
+                    NonlinearMultiDomainIntegrator(Dict("all" => composed)))
+        @test unknown_size(setup_operator(strategy, wrapped, dh)) == ndofs(dh) + 2 * getncells(grid)
+    end
+end
+
+@testset "A missing cell cache method is a setup error" begin
+    grid = generate_grid(Quadrilateral, (2, 2))
+    dh = DofHandler(grid)
+    add!(dh, :u, Lagrange{RefQuadrilateral, 1}())
+    close!(dh)
+    strategy = AssemblyStrategy(SequentialCPUDevice())
+
+    # Declaring facet items does not stand in for it: the boundary alone would assemble.
+    forgotten = ForgottenCellCacheIntegrator(Set(getfacetset(grid, "right")))
+    @test_throws "return `EmptyVolumetricElementCache()` explicitly" setup_operator(strategy, forgotten, dh)
+
+    # Methods of another arity on the integrator's type are not the engine's business.
+    @test setup_operator(strategy, SeveralArityIntegrator(), dh) isa FerriteOperators.LinearizedFerriteOperator
 end
 

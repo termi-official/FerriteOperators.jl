@@ -9,14 +9,18 @@ operator hosts different physics per subdomain. The keys are names of
 
 A name resolves everything the subdomain it claims declares — its element
 cache, its [`facet_items`](@ref) and their surface cache, its global dofs;
-facetset names play no part in the claim.
+facetset names play no part in the claim. Terms declared once for the whole
+handler — a facet term spanning several subdomains, an algebraic term — sit
+beside the router in a [`NonlinearCompositeIntegrator`](@ref) rather than in
+every subdomain's sub-integrator. [`algebraic_items`](@ref) are not routed:
+sub-integrators declaring them under more than one name are an `ArgumentError`.
 
 Each subdomain must lie entirely within one declared cellset. **Production mode
 assumes this holds and does not verify it** — a subdomain's first cell alone
 decides its claim. [`FerriteOperators.debug_mode`](@ref) replaces the sample
 with an exhaustive check of every cell.
 
-Resolution runs once per operator setup. `ArgumentError`s in **both** modes:
+Resolution runs at operator setup. `ArgumentError`s in **both** modes:
 
 - a declared name that is not a cellset of the grid,
 - a subdomain whose first cell is owned by no declared name,
@@ -54,16 +58,6 @@ end
 
 const AnyMultiDomainIntegrator = Union{NonlinearMultiDomainIntegrator, BilinearMultiDomainIntegrator, LinearMultiDomainIntegrator}
 
-# Resolution is hoisted to the plural hook: once per operator setup instead of
-# once per subdomain. Decoration stays per-subdomain, since neighbouring
-# sub-integrators may differ in needing it.
-function setup_elements(integrator::AnyMultiDomainIntegrator, dh::AbstractDofHandler, form, ad_backend, n_global_dofs)
-    resolved = zip(subintegrators_per_subdomain(integrator, dh), dh.subdofhandlers, n_global_dofs)
-    needs_ad_decoration(integrator) ||
-        return [with_assembly_form(setup_element_cache(sub, sdh), form, sdh) for (sub, sdh, _) in resolved]
-    return [setup_decorated_element_cache(sub, sdh, form, ad_backend, n) for (sub, sdh, n) in resolved]
-end
-
 # A subdomain's global dofs are its sub-integrator's, like its caches — one
 # forward per family, since each family sizes its local system from its own.
 global_dofs(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler) =
@@ -76,71 +70,32 @@ facet_items(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler) =
     facet_items(subintegrator_for_subdomain(integrator.subintegrators, sdh), sdh)
 setup_facet_item_cache(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler) =
     setup_facet_item_cache(subintegrator_for_subdomain(integrator.subintegrators, sdh), sdh)
+facet_item_cache(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler, positions) =
+    facet_item_cache(subintegrator_for_subdomain(integrator.subintegrators, sdh), sdh, positions)
 
-"""
-    algebraic_items(integrator::AnyMultiDomainIntegrator, dh)
-    setup_algebraic_cache(integrator::AnyMultiDomainIntegrator, dh)
+# In sorted name order, so a rejection names the same offender on every run.
+_subdomain_names(integrator::AnyMultiDomainIntegrator) = sort!(collect(keys(integrator.subintegrators)))
+subintegrators(integrator::AnyMultiDomainIntegrator) =
+    [integrator.subintegrators[name] for name in _subdomain_names(integrator)]
 
-A routed integrator's algebraic declaration is the declaration of the one
-sub-integrator that makes one. The algebraic family is declared over the WHOLE
-`DofHandler`, not per subdomain, so there is no subdomain claim to route on the
-way the cache and dof hooks above do; and the single-declaration model
-([`algebraic_items`](@ref)) has no rule for merging two declarations, so
-several declaring sub-integrators are rejected rather than silently merged or
-silently dropped.
-"""
-function algebraic_items(integrator::AnyMultiDomainIntegrator, dh::AbstractDofHandler)
-    sub = _algebraic_subintegrator(integrator, dh)
-    return sub === nothing ? () : algebraic_items(sub, dh)
-end
-
-function setup_algebraic_cache(integrator::AnyMultiDomainIntegrator, dh::AbstractDofHandler)
-    sub = _algebraic_subintegrator(integrator, dh)
-    sub === nothing && throw(ArgumentError(
-        "No sub-integrator of this $(nameof(typeof(integrator))) declares `algebraic_items`, " *
-        "so there is no algebraic cache to build."))
-    return setup_algebraic_cache(sub, dh)
-end
-
-# The sub-integrator whose declaration is the router's, or `nothing` where none
-# declares. Names are visited in sorted order, so the rejection below names the
-# same offenders on every run.
-function _algebraic_subintegrator(integrator::AnyMultiDomainIntegrator, dh)
-    declaring = filter(sort!(collect(keys(integrator.subintegrators)))) do name
-        !isempty(algebraic_items(integrator.subintegrators[name], dh))
+# The algebraic family is declared over the whole `DofHandler`, so there is no
+# subdomain claim to route it by, and a sub-integrator standing under several
+# names would be a term once per name.
+function validate_algebraic_terms(integrator::AnyMultiDomainIntegrator, dh)
+    declaring = filter(_subdomain_names(integrator)) do name
+        !isempty(algebraic_terms(integrator.subintegrators[name], dh))
     end
-    isempty(declaring) && return nothing
-    length(declaring) == 1 || throw(ArgumentError(
+    length(declaring) ≤ 1 || throw(ArgumentError(
         "The sub-integrators $(declaring) each declare `algebraic_items`. The declaration covers " *
-        "the whole DofHandler, so a multi-domain integrator carries at most one: merge them into " *
-        "a single declaration on one sub-integrator."))
-    return integrator.subintegrators[only(declaring)]
+        "the whole DofHandler, so a multi-domain integrator carries the algebraic terms of at " *
+        "most one of them: declare them beside it, in a composite integrator."))
+    return nothing
 end
 
-# A router answers every declaration hook out of the claiming sub-integrator's,
-# so each of them is a declaration subject in its own right. Names are visited
-# in sorted order, so a signature rejection names the same offender on every run.
-function _declaration_subjects!(subjects, integrator::AnyMultiDomainIntegrator)
-    push!(subjects, integrator)
-    for name in sort!(collect(keys(integrator.subintegrators)))
-        _declaration_subjects!(subjects, integrator.subintegrators[name])
-    end
-    return subjects
-end
-
-# Available for direct use, but pays a full resolution — the engine calls the
-# plural hook above.
-setup_element_cache(element_model::AnyMultiDomainIntegrator, sdh::SubDofHandler) =
-    setup_element_cache(subintegrator_for_subdomain(element_model.subintegrators, sdh), sdh)
-
-"""
-    subintegrators_per_subdomain(integrator, dh) -> Vector
-
-The sub-integrator claiming each subdomain of `dh`, in `dh.subdofhandlers`
-order.
-"""
-subintegrators_per_subdomain(integrator::AnyMultiDomainIntegrator, dh::AbstractDofHandler) =
-    [integrator.subintegrators[name] for name in resolve_subdomain_claims(integrator.subintegrators, dh)]
+setup_element_cache(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler) =
+    setup_element_cache(subintegrator_for_subdomain(integrator.subintegrators, sdh), sdh)
+cell_term(integrator::AnyMultiDomainIntegrator, sdh::SubDofHandler, positions) =
+    cell_term(subintegrator_for_subdomain(integrator.subintegrators, sdh), sdh, positions)
 
 """
     subintegrator_for_subdomain(subintegrators::Dict{String}, sdh::SubDofHandler)

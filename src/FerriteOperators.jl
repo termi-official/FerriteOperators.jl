@@ -82,11 +82,10 @@ abstract type AbstractNonlinearIntegrator end
 """
     AbstractCondensedNonlinearIntegrator <: AbstractNonlinearIntegrator
 
-Supertype of [`AbstractNonlinearIntegrator`](@ref)s whose elements condense
-internal state ([`has_internal_state`](@ref)): the dispatch anchor a
-downstream integrator subtypes to opt into the condensation machinery
-([`condense_internal!`](@ref), the `InternalVariableHandler` block, the
-admissibility checks that reject an AD fallback over hidden state).
+Supertype for [`AbstractNonlinearIntegrator`](@ref)s whose elements condense
+internal state. A marker for downstream dispatch: the engine treats a subtype
+as any other nonlinear integrator and reads condensation off the element cache
+([`has_internal_state`](@ref)).
 """
 abstract type AbstractCondensedNonlinearIntegrator <: AbstractNonlinearIntegrator end
 
@@ -239,7 +238,7 @@ export MassProlongatorIntegrator
 export NestedMassProlongatorIntegrator
 export setup_element_cache
 export compose_element_caches
-export global_dofs, global_dof_range
+export global_dofs, global_dof_range, with_global_dof_positions
 export facet_items, setup_facet_item_cache, facet_item_global_dofs, facet_item_global_dof_range
 export FacetItemDomain
 export evaluate_facet_functional

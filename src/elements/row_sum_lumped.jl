@@ -73,14 +73,7 @@ facet_item_global_dofs(integrator::RowSumLumped, sdh::SubDofHandler) =
     facet_item_global_dofs(integrator.inner, sdh)
 setup_facet_item_cache(integrator::RowSumLumped, sdh::SubDofHandler) =
     setup_facet_item_cache(integrator.inner, sdh)
-algebraic_items(integrator::RowSumLumped, dh::AbstractDofHandler) = algebraic_items(integrator.inner, dh)
-setup_algebraic_cache(integrator::RowSumLumped, dh::AbstractDofHandler) =
-    setup_algebraic_cache(integrator.inner, dh)
-function _declaration_subjects!(subjects, integrator::RowSumLumped)
-    push!(subjects, integrator)
-    _declaration_subjects!(subjects, integrator.inner)
-    return subjects
-end
+subintegrators(integrator::RowSumLumped) = (integrator.inner,)
 
 duplicate_for_device(device, c::RowSumLumpedElementCache) =
     RowSumLumpedElementCache(duplicate_for_device(device, c.inner), similar(c.scratch))

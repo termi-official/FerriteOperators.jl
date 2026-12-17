@@ -95,16 +95,18 @@ instead of at setup.
 
 What the operator's global matrix looks like is the *operator specification*
 carried by [`FullAssembly`](@ref). [`StandardOperatorSpecification`](@ref) — the
-default — gives a monolithic `SparseMatrixCSC`, and both specifications take the
-same two pattern declarations:
+default — gives a monolithic `SparseMatrixCSC`. Its pattern is the
+`DofHandler`'s cell pattern plus the entries the integrator's declarations
+imply: the block over `[celldofs; declared dofs]` of every cell under
+[`global_dofs`](@ref) and of every facet item under
+[`facet_item_global_dofs`](@ref) — see
+[Elements with global dofs](elements.md#Elements-with-global-dofs) — and the
+block over the dofs of every algebraic item, see
+[Algebraic terms](elements.md#Algebraic-terms-(items-with-no-mesh-support)).
+Both specifications take the same pattern declarations on top:
 
 - `algebraic_couplings`, Ferrite coupling descriptors (`CellCoupling`,
-  `FacetCoupling`, `AlgebraicCoupling`) for the entries a
-  [`global_dofs`](@ref) or [`facet_item_global_dofs`](@ref) declaration couples
-  into — see
-  [Elements with global dofs](elements.md#Elements-with-global-dofs) — and for
-  those an [`algebraic_items`](@ref) declaration needs, see
-  [Algebraic terms](elements.md#Algebraic-terms-(items-with-no-mesh-support));
+  `FacetCoupling`, `AlgebraicCoupling`), added to the pattern;
 - `constraint_handler`, which adds the entries Ferrite's CONSTRAINT
   condensation needs room to write (unrelated to the internal-variable
   condensation of [Condensed elements](elements.md#Condensed-elements-(internal-variables))).
@@ -132,8 +134,7 @@ SparseMatricesCSR, so the user loads them and names the type.
 using BlockArrays, SparseMatricesCSR
 
 spec     = BlockedOperatorSpecification([nu, nalg],
-                                        BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}};
-                                        algebraic_couplings = (coupling,))
+                                        BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}})
 strategy = AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), SequentialCPUDevice())
 op       = setup_operator(strategy, integrator, dh)
 

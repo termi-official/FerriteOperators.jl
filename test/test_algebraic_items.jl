@@ -30,6 +30,12 @@ else
         FerriteOperators.EmptyVolumetricElementCache()
     FerriteOperators.setup_algebraic_cache(::DeclaredAlgebraicItems{true}, dh) = NoopAlgebraicCache()
 
+    # A downstream wrapper: `subintegrators` is all it says about its structure.
+    struct PassThroughIntegrator{I} <: AbstractNonlinearIntegrator
+        inner::I
+    end
+    FerriteOperators.subintegrators(m::PassThroughIntegrator) = (m.inner,)
+
     # A cache that claims condensed internal state without an analytic
     # `Consistent` kernel — the combination the AD decorator serves through
     # `condensed_corrector`, which is field-space sized.
@@ -99,12 +105,14 @@ else
             @test opad.J[item_dofs, item_dofs] ≈ Kref[item_dofs, item_dofs]
         end
 
-        @testset "sparsity declaration is the caller's" begin
-            # Without the `AlgebraicCoupling` the (p₁, p₂) off-diagonal has no
-            # entry and Ferrite rejects the item's first scatter.
-            plain = setup_operator(
-                sequential_strategy(StandardOperatorSpecification(; algebraic_couplings = (cell_coupling,))), m, dh)
-            @test_throws Exception update_linearization!(plain, zeros(n), u, θ)
+        @testset "the pattern follows the declaration" begin
+            # No descriptor: the cells' augmented blocks and each item's own
+            # dofs are in the pattern.
+            inferred = setup_operator(sequential_strategy(StandardOperatorSpecification()), m, dh)
+            r = zeros(n)
+            update_linearization!(inferred, r, u, θ)
+            @test inferred.J ≈ Kref
+            @test nnz(inferred.J) == nnz(Kref)
         end
 
         @testset "parallel device with atomic scatter" begin
@@ -181,37 +189,67 @@ else
             @test_throws ArgumentError FerriteOperators.validate_algebraic_cache(CondensedProbeCache())
         end
 
-        @testset "multi-domain routing forwards the algebraic declaration" begin
-            # Unforwarded, a wrapped sub-integrator's declaration would fall
-            # back to the framework default `()` and the family would silently
-            # vanish from the operator.
+        @testset "a router's algebraic term is its one declaring sub-integrator" begin
             grid = Ferrite.get_grid(dh)
             addcellset!(grid, "everything", Set(1:getncells(grid)))
             sub     = DeclaredAlgebraicItems([[1, 2], [2, 3]])
             wrapped = NonlinearMultiDomainIntegrator(Dict("everything" => sub))
-
-            @test algebraic_items(wrapped, dh) == algebraic_items(sub, dh)
-            @test setup_algebraic_cache(wrapped, dh) isa NoopAlgebraicCache
+            @test FerriteOperators.algebraic_terms(wrapped, dh) == (sub,)
+            # The wrapper declares no items of its own.
+            @test algebraic_items(wrapped, dh) == ()
 
             op = setup_operator(sequential_strategy(spec), wrapped, dh)
             @test last(op.engine.subdomain_caches).domain isa FerriteOperators.AlgebraicDomain
 
-            # The declaration covers the whole DofHandler, so two declaring
-            # sub-integrators have no merge rule and are rejected.
-            @test_throws ArgumentError algebraic_items(
-                NonlinearMultiDomainIntegrator(Dict("everything" => sub, "other" => sub)), dh)
+            # The declaration covers the whole DofHandler, so a router does
+            # not say which of two declaring sub-integrators it means — the
+            # same one under two names included.
+            for other in (sub, DeclaredAlgebraicItems([[3, 4]]))
+                ambiguous = NonlinearMultiDomainIntegrator(Dict("other" => other, "everything" => sub))
+                for integrator in (ambiguous, NonlinearCompositeIntegrator(ambiguous, sub))
+                    err = @test_throws ArgumentError FerriteOperators.algebraic_terms(integrator, dh)
+                    @test occursin("[\"everything\", \"other\"]", err.value.msg)
+                end
+            end
         end
 
-        @testset "composition forwards the algebraic declaration" begin
-            wrapped = NonlinearCompositeIntegrator(m, DeclaredAlgebraicItems(Vector{Int}[]))
-            op = setup_operator(sequential_strategy(spec), wrapped, dh)
-            r  = zeros(n)
-            update_linearization!(op, r, u, θ)
-            @test op.J ≈ Kref
-            @test r ≈ rref
+        @testset "a wrapper states what it wraps once" begin
+            sub = DeclaredAlgebraicItems([[1, 2], [2, 3]])
+            @test FerriteOperators.algebraic_terms(PassThroughIntegrator(sub), dh) == (sub,)
+            @test FerriteOperators.algebraic_terms(PassThroughIntegrator(PassThroughIntegrator(sub)), dh) == (sub,)
+            # A composite is the sum of its terms, a term named twice counting twice.
+            @test FerriteOperators.algebraic_terms(NonlinearCompositeIntegrator(sub, PassThroughIntegrator(sub)), dh) == (sub, sub)
+        end
 
-            @test_throws "each declare `algebraic_items`" setup_operator(
-                sequential_strategy(spec), NonlinearCompositeIntegrator(m, DeclaredAlgebraicItems([[1, 2]])), dh)
+        @testset "several algebraic terms, each with its own tail and item size" begin
+            # Two cell terms with different `global_dofs` tails, and three
+            # algebraic terms: two-dof items on `(p₁, p₂)`, on `(p₂, p₁)`, and
+            # single-dof items on each, all of them sharing dofs.
+            swapped = ReservoirIntegrator(; variable_names = (:p2, :p1), α = -0.4,
+                                          conductances = [0.8], sources = [0.1])
+            rows    = LumpedRowsIntegrator([[:p1], [:p2]], 0.3)
+            terms   = (m, swapped, rows)
+            composite = NonlinearCompositeIntegrator(terms...)
+            @test global_dofs(composite, dh.subdofhandlers[1]) == item_dofs
+            @test FerriteOperators.algebraic_terms(composite, dh) == terms
+
+            states = (u = u, q = InternalSource(u), qprev = InternalSource(u))
+            for strategy in (AssemblyStrategy(SequentialCPUDevice()),
+                             AssemblyStrategy(PolyesterDevice(min_items_per_worker = 1)))
+                whole = linearized(strategy, composite, dh, states, θ)
+                parts = [linearized(strategy, term, dh, states, θ) for term in terms]
+                @test whole.J ≈ sum(part.J for part in parts)
+                @test whole.r ≈ sum(part.r for part in parts)
+            end
+
+            # Coloring isolates no dof shared between two terms' items; the
+            # terms are swept one after the other instead.
+            uncoupled = (ReservoirIntegrator(; coupled = false), rows)
+            colored   = AssemblyStrategy(FullAssembly(), ColoredScheduling(), PolyesterDevice(min_items_per_worker = 1))
+            whole = linearized(colored, NonlinearCompositeIntegrator(uncoupled...), dh, states, θ)
+            parts = [linearized(AssemblyStrategy(SequentialCPUDevice()), term, dh, states, θ) for term in uncoupled]
+            @test whole.J ≈ sum(part.J for part in parts)
+            @test whole.r ≈ sum(part.r for part in parts)
         end
 
         @testset "AffineRate slots reconstruct over the item's dofs" begin
