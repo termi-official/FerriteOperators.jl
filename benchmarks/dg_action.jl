@@ -451,8 +451,8 @@ function run_case(order, n)
     # second assembly. Both are setup costs and neither is timed.
     #
     # The interior-facet coupling is not in the `DofHandler`'s cell pattern, so the
-    # specification declares it.
-    spec = StandardOperatorSpecification(; sparsity_entries = interior_facet_entries!)
+    # operator pattern declares it.
+    spec = StandardOperatorSpecification(; pattern = OperatorPattern(; entries = interior_facet_entries!))
     A = let op = setup_operator(AssemblyStrategy(SequentialCPUDevice{Tv, Ti}();
                                                  form = FullAssembly(spec)), integrator, dh)
         update_operator!(op, nothing)

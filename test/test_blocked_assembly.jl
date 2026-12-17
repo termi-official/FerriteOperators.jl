@@ -36,15 +36,16 @@ else
         nu    = n - nalg
         u     = 0.01 .* sin.(0.7 .* (1:n))
 
+        integrator = StressDrivenIntegrator(var, E, σ̄)
         monolithic = AssemblyStrategy(
-            FullAssembly(StandardOperatorSpecification(; algebraic_couplings = (coupling,))),
+            FullAssembly(StandardOperatorSpecification(; pattern = OperatorPattern(;
+                integrators = (integrator,), algebraic_couplings = (coupling,)))),
             SequentialScheduling(), SequentialCPUDevice())
         # No descriptor: the blocked pattern follows the `global_dofs` declaration.
         blocked_spec = BlockedOperatorSpecification(
             [nu, nalg], BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}})
         blocked = AssemblyStrategy(FullAssembly(blocked_spec), SequentialScheduling(), SequentialCPUDevice())
 
-        integrator = StressDrivenIntegrator(var, E, σ̄)
         opmono = setup_operator(monolithic, integrator, dh)
         opblk  = setup_operator(blocked, integrator, dh)
 

@@ -389,9 +389,9 @@ Two structural consequences of a local system spanning more than one cell:
   sides do not touch.
 - The entries that window addresses are not in the `DofHandler`'s cell pattern.
   The pattern follows the DECLARATIONS of the shipped families
-  ([`add_item_entries!`](@ref)) and never a provider's own
-  adjacency, so declare them through the operator specification's
-  `sparsity_entries` ([`StandardOperatorSpecification`](@ref)).
+  ([`add_declared_entries!`](@ref)) and never a provider's own
+  adjacency, so declare them through the operator pattern's `entries`
+  ([`OperatorPattern`](@ref)).
 
 **New item FAMILIES** — the two seams above narrow what the CELL family
 positions on and enumerates, which is all a family riding the cell route needs.

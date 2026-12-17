@@ -497,6 +497,33 @@ wrong is found at the first assembly rather than at setup.
 **Rejected: inferring from the kernels.** Which entries a kernel fills is a
 property of its code, not of anything the framework can read at setup.
 
+### Why the pattern is an object operators share
+
+**Question.** Two operators over one `DofHandler` have their matrices added
+entry by entry, and only one of the two integrators declares anything. Who makes
+the patterns equal?
+
+**Answer.** The operators hold the same [`OperatorPattern`](@ref). It lists the
+integrators whose declarations enter the pattern, and every matrix allocated on
+it carries the entries they imply
+([`add_declared_entries!`](@ref)).
+
+**Why.** Sharing is a statement about the operators, so it is made once, on an
+object they hold in common, and identity of that object is what sharing means.
+The object holds the description of the pattern and not a built one: each
+matrix is allocated from it in the type its own specification names, in
+whatever order the operators are set up.
+
+**Rejected: naming the integrators on the specification.** The patterns come
+out equal, but the sharing stays implicit. Nothing ties the matrices together
+once a pattern has to be rebuilt.
+
+**Rejected: a pre-built pattern, or joining the pattern group of an existing
+matrix.** A built pattern is memory every operator keeps for its lifetime.
+Joining a group makes the operator set up first decide the pattern of the
+second, and aliasing index arrays ([`share_pattern`](@ref)) needs a method per
+matrix format.
+
 ### Why a composed term is told where its global dofs sit
 
 **Answer.** An element cache resolves the local indices of its global dofs from

@@ -318,8 +318,8 @@ never the augmented size.
 
 **The sparsity follows the declaration.** The block over
 `[celldofs(cell); the declared dofs]` of every cell of the subdomain is part of
-the operator's pattern. That is dense per item: an element that fills only part
-of its block still gets all of it.
+the operator's pattern ([`OperatorPattern`](@ref)). That is dense per item: an
+element that fills only part of its block still gets all of it.
 
 Setup raises the restrictions this layout implies. [`ColoredScheduling`](@ref)
 is rejected — coloring works by giving no two items of a color a shared dof,

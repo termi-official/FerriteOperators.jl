@@ -37,7 +37,7 @@ function StageBlockOperator(op, A::AbstractMatrix, c::AbstractVector, Δt)
     size(A) == (s, s) || throw(DimensionMismatch(
         "tableau A is $(size(A)) but c has $s entries."))
     T   = float(promote_type(eltype(A), eltype(c), typeof(Δt)))
-    K   = create_system_matrix(op.engine)
+    K   = create_system_matrix(op.engine, op.integrator)
     Ju  = [i == 1 ? K : share_pattern(K) for i in 1:s]
     Jdu = [share_pattern(K) for _ in 1:s]
     return StageBlockOperator(Ju, Jdu, Matrix{T}(A), Vector{T}(c), convert(T, Δt))

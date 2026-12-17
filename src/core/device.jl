@@ -434,7 +434,7 @@ setup, each with a message naming the limitation: facet items,
 algebraic items, patch and transfer operators, condensed internal state,
 nonlinear (AD-decorated) integrators, a
 [`BlockedOperatorSpecification`](@ref), constraints declared on the operator
-specification, [`global_dofs`](@ref) declarations, and a matrix type Ferrite has
+pattern, [`global_dofs`](@ref) declarations, and a matrix type Ferrite has
 no assembler for. Value-returning sweeps (functionals, quadrature evaluation)
 are rejected when they run.
 """

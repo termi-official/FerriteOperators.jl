@@ -22,7 +22,7 @@ end
 dg_cuda_assembled(integrator, dh) = let op = setup_operator(
         AssemblyStrategy(SequentialCPUDevice();
             form = FullAssembly(StandardOperatorSpecification(;
-                sparsity_entries = interior_facet_entries!))), integrator, dh)
+                pattern = OperatorPattern(; entries = interior_facet_entries!)))), integrator, dh)
     update_operator!(op, nothing)
     op.A
 end

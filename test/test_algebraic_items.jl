@@ -56,7 +56,12 @@ else
     @testset "Algebraic items" begin
         testbed = reservoir_testbed((2, 2))
         (; dh, cell_coupling, item_coupling, item_dofs) = testbed
-        spec  = StandardOperatorSpecification(; algebraic_couplings = (cell_coupling, item_coupling))
+        # The operator of `integrator` on the pattern of its own declarations
+        # plus the coupling descriptors.
+        coupled_operator(integrator; scheduling = SequentialScheduling(), device = SequentialCPUDevice(), kwargs...) =
+            setup_operator(AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern = OperatorPattern(;
+                integrators = (integrator,), algebraic_couplings = (cell_coupling, item_coupling)))), scheduling, device),
+                integrator, dh; kwargs...)
         n     = ndofs(dh)
         u     = 0.1 .* sin.(0.9 .* (1:n))
         θ     = 1.3
@@ -73,14 +78,14 @@ else
             @test FerriteOperators.compute_partition(SequentialScheduling(), provider) == ([1, 2],)
             @test FerriteOperators.compute_partition(ColoredScheduling(), provider) == [[1], [2]]
             # The engine appends the family after the cell subdomains.
-            op = setup_operator(sequential_strategy(spec), m, dh)
+            op = coupled_operator(m)
             @test length(op.engine.subdomain_caches) == length(dh.subdofhandlers) + 1
             @test first(op.engine.subdomain_caches).domain isa FerriteOperators.AssemblyDomain
             @test last(op.engine.subdomain_caches).domain isa FerriteOperators.AlgebraicDomain
         end
 
         @testset "analytic kernels against the Ferrite reference" begin
-            op = setup_operator(sequential_strategy(spec), m, dh)
+            op = coupled_operator(m)
             r  = zeros(n)
             update_linearization!(op, r, u, θ)
             @test op.J ≈ Kref
@@ -97,7 +102,7 @@ else
         @testset "AD algebraic kernel reproduces the analytic one" begin
             # Only the residual kernel is analytic here, so the whole 2×2 item
             # block comes out of the decorator's ForwardDiff seeding.
-            opad = setup_operator(sequential_strategy(spec), ReservoirIntegrator(; analytic = false), dh)
+            opad = coupled_operator(ReservoirIntegrator(; analytic = false))
             r = zeros(n)
             update_linearization!(opad, r, u, θ)
             @test opad.J ≈ Kref
@@ -118,8 +123,8 @@ else
         @testset "parallel device with atomic scatter" begin
             # Chunk size 1 puts each of the two colliding items on its own
             # worker, which is exactly what the atomic scatter has to resolve.
-            opseq = setup_operator(sequential_strategy(spec), m, dh)
-            oppar = setup_operator(AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), PolyesterDevice(min_items_per_worker = 1)), m, dh)
+            opseq = coupled_operator(m)
+            oppar = coupled_operator(m; device = PolyesterDevice(min_items_per_worker = 1))
             rs = zeros(n); update_linearization!(opseq, rs, u, θ)
             rp = zeros(n); update_linearization!(oppar, rp, u, θ)
             @test oppar.J ≈ opseq.J
@@ -131,8 +136,8 @@ else
             # colored run uses the uncoupled cell term.
             mu = ReservoirIntegrator(; coupled = false)
             @test isempty(global_dofs(mu, dh.subdofhandlers[1]))
-            ops = setup_operator(sequential_strategy(spec), mu, dh)
-            opc = setup_operator(AssemblyStrategy(FullAssembly(spec), ColoredScheduling(), PolyesterDevice(min_items_per_worker = 1)), mu, dh)
+            ops = coupled_operator(mu)
+            opc = coupled_operator(mu; scheduling = ColoredScheduling(), device = PolyesterDevice(min_items_per_worker = 1))
             rs = zeros(n); update_linearization!(ops, rs, u, θ)
             rc = zeros(n); update_linearization!(opc, rc, u, θ)
             @test opc.J ≈ ops.J
@@ -146,7 +151,7 @@ else
         @testset "parameter sensitivity of the 0D rows" begin
             # ∂F/∂θ is carried entirely by the item sources: −s_k on p₁, +s_k on
             # p₂, and nothing anywhere else.
-            opad = setup_operator(sequential_strategy(spec), ReservoirIntegrator(; analytic = false), dh)
+            opad = coupled_operator(ReservoirIntegrator(; analytic = false))
             B = zeros(n, 1)
             update_parameter_jacobian!(B, opad, u, θ)
             @test B[item_dofs[1], 1] ≈ -sum(m.sources)
@@ -155,15 +160,15 @@ else
         end
 
         @testset "reductions reach the family and default to no contribution" begin
-            op = setup_operator(sequential_strategy(spec), m, dh)
+            op = coupled_operator(m)
             # The items run and answer `nothing`, so the domain integral is the
             # cell sum — the grid's area.
             @test evaluate_functional(op, FunctionalKind(:reservoir_volume), (u = u,), θ) ≈ 4.0
         end
 
         @testset "an algebraic contribution folds with the cell sum, decorated or not" begin
-            decorated   = setup_operator(sequential_strategy(spec), m, dh)
-            undecorated = setup_operator(sequential_strategy(spec), m, dh; ad_backend = nothing)
+            decorated   = coupled_operator(m)
+            undecorated = coupled_operator(m; ad_backend = nothing)
             @test last(decorated.engine.subdomain_caches).domain.element isa ADElementCache
             @test !(last(undecorated.engine.subdomain_caches).domain.element isa ADElementCache)
 
@@ -173,17 +178,16 @@ else
         end
 
         @testset "declaration validation" begin
-            strategy = sequential_strategy(spec)
             # No `setup_algebraic_cache` for a declaration that has items.
-            @test_throws ArgumentError setup_operator(strategy, DeclaredAlgebraicItems([[1]]; with_cache = false), dh)
+            @test_throws ArgumentError coupled_operator(DeclaredAlgebraicItems([[1]]; with_cache = false))
             # Items of different sizes cannot share one set of local buffers.
-            @test_throws ArgumentError setup_operator(strategy, DeclaredAlgebraicItems([[1, 2], [3]]), dh)
+            @test_throws ArgumentError coupled_operator(DeclaredAlgebraicItems([[1, 2], [3]]))
             # Out of bounds, repeated within an item, or empty.
-            @test_throws ArgumentError setup_operator(strategy, DeclaredAlgebraicItems([[n + 1]]), dh)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredAlgebraicItems([[1, 1]]), dh)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredAlgebraicItems([Int[]]), dh)
+            @test_throws ArgumentError coupled_operator(DeclaredAlgebraicItems([[n + 1]]))
+            @test_throws ArgumentError coupled_operator(DeclaredAlgebraicItems([[1, 1]]))
+            @test_throws ArgumentError coupled_operator(DeclaredAlgebraicItems([Int[]]))
             # A well-formed declaration passes the same route.
-            @test setup_operator(strategy, DeclaredAlgebraicItems([[1, 2], [2, 3]]), dh) isa
+            @test coupled_operator(DeclaredAlgebraicItems([[1, 2], [2, 3]])) isa
                 FerriteOperators.AbstractNonlinearOperator
             # A cache without the mandatory residual kernel.
             @test_throws ArgumentError FerriteOperators.validate_algebraic_cache(CondensedProbeCache())
@@ -198,7 +202,7 @@ else
             # The wrapper declares no items of its own.
             @test algebraic_items(wrapped, dh) == ()
 
-            op = setup_operator(sequential_strategy(spec), wrapped, dh)
+            op = coupled_operator(wrapped)
             @test last(op.engine.subdomain_caches).domain isa FerriteOperators.AlgebraicDomain
 
             # The declaration covers the whole DofHandler, so a router does
@@ -255,8 +259,7 @@ else
         @testset "AffineRate slots reconstruct over the item's dofs" begin
             # The 0D rows READ the rate slot here, so the reconstruction is
             # visible in the residual and not only in a workspace buffer.
-            op = setup_operator(sequential_strategy(spec), ReservoirIntegrator(; reads_du = true), dh;
-                                slots = (:u, :du))
+            op = coupled_operator(ReservoirIntegrator(; reads_du = true); slots = (:u, :du))
             uprev = 0.05 .* cos.(1:n)
 
             rate = zeros(n)
@@ -280,7 +283,7 @@ else
             # of an `InternalSource` is the empty vector — the same states
             # NamedTuple serves condensed cell elements and algebraic items in
             # one operator.
-            op = setup_operator(sequential_strategy(spec), m, dh; slots = (:u, :q))
+            op = coupled_operator(m; slots = (:u, :q))
             r = zeros(n)
             update_linearization!(op, r, (u = u, q = InternalSource(u)), θ, nothing)
             @test r ≈ rref
@@ -306,10 +309,11 @@ else
         end
 
         @testset "patch assembly rejects declared global dofs" begin
+            m = StressDrivenIntegrator(sd.var, sd.E, sd.σ̄)
+            pattern = OperatorPattern(; integrators = (m,), algebraic_couplings = (sd.coupling,))
             op = setup_operator(
-                AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; algebraic_couplings = (sd.coupling,))),
-                                 SequentialScheduling(), SequentialCPUDevice()),
-                StressDrivenIntegrator(sd.var, sd.E, sd.σ̄), sd.dh)
+                AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern)),
+                                 SequentialScheduling(), SequentialCPUDevice()), m, sd.dh)
             provider = PatchItems(sdh, [[1, 2]])
             @test_throws ArgumentError patch_workspace(op, provider)
             @test_throws ArgumentError foreach_patch((ws, pid) -> nothing, op, provider,

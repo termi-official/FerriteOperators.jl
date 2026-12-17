@@ -338,7 +338,7 @@ function jump_testbed(dims = (4, 3))
     add!(dh, :u, DiscontinuousLagrange{RefQuadrilateral, 1}())
     close!(dh)
     prs  = horizontal_pairs(dims...)
-    spec = StandardOperatorSpecification(; sparsity_entries = pair_sparsity(prs))
+    spec = StandardOperatorSpecification(; pattern = OperatorPattern(; entries = pair_sparsity(prs)))
     return (; grid, dh, prs,
             integrator = JumpPenaltyIntegrator(JUMP_η, JUMP_α, prs),
             spec)

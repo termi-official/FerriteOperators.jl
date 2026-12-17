@@ -94,24 +94,43 @@ instead of at setup.
 ## The assembled matrix
 
 What the operator's global matrix looks like is the *operator specification*
-carried by [`FullAssembly`](@ref). [`StandardOperatorSpecification`](@ref) — the
-default — gives a monolithic `SparseMatrixCSC`. Its pattern is the
+carried by [`FullAssembly`](@ref): the matrix format and the sparsity pattern.
+[`StandardOperatorSpecification`](@ref) — the default — gives a monolithic
+`SparseMatrixCSC`.
+
+The pattern is an [`OperatorPattern`](@ref). Without one an operator gets a
+pattern of its own, `OperatorPattern(; integrators = (integrator,))`: the
 `DofHandler`'s cell pattern plus the entries the integrator's declarations
-imply: the block over `[celldofs; declared dofs]` of every cell under
+imply, which are the block over `[celldofs; declared dofs]` of every cell under
 [`global_dofs`](@ref) and of every facet item under
 [`facet_item_global_dofs`](@ref) — see
 [Elements with global dofs](elements.md#Elements-with-global-dofs) — and the
 block over the dofs of every algebraic item, see
 [Algebraic terms](elements.md#Algebraic-terms-(items-with-no-mesh-support)).
-Both specifications take the same pattern declarations on top:
+A pattern passed to the specification states everything beyond the cell
+pattern itself:
 
+- `integrators`, whose declarations enter the pattern as above;
 - `algebraic_couplings`, Ferrite coupling descriptors (`CellCoupling`,
-  `FacetCoupling`, `AlgebraicCoupling`), added to the pattern;
-- `constraint_handler`, which adds the entries Ferrite's CONSTRAINT
+  `FacetCoupling`, `AlgebraicCoupling`);
+- `constraint_handler`, which adds the entries Ferrite's constraint
   condensation needs room to write (unrelated to the internal-variable
   condensation of [Condensed elements](elements.md#Condensed-elements-(internal-variables))).
   Sparsity **only**: applying the constraints to the assembled system stays with
-  the caller, through Ferrite's `apply!`/`apply_assemble!`.
+  the caller, through Ferrite's `apply!`/`apply_assemble!`;
+- `entries`, a callable `f(sp, dh)` adding what a downstream item family
+  couples, see [Example elements](example-elements.md).
+
+```julia
+pattern  = OperatorPattern(; integrators = (integrator,), constraint_handler = ch)
+spec     = StandardOperatorSpecification(; pattern)
+strategy = AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), SequentialCPUDevice())
+```
+
+The pattern is exactly what the object describes. The operator's own integrator
+is not added to it, and setting up an operator whose integrator declares entries
+the listed integrators do not imply is an error. Operators holding the same
+object share the pattern, see [Components and stage operators](@ref).
 
 !!! note "`algebraic_couplings` requires Ferrite's mesh-free algebraic variables"
     See the canonical capability note under [Algebraic
@@ -257,6 +276,26 @@ member; structural mutation of a component breaks the bag and is not
 supported. Components are plain system matrices — every assembly entry point
 fills them. `combine!` is eltype-generic: real components with complex weights
 combine into a complex target from `share_pattern(A, ComplexF64)`.
+
+Operators of different integrators share a pattern by holding the same
+[`OperatorPattern`](@ref). A mass operator set up beside a tangent operator
+whose integrator declares [`facet_item_global_dofs`](@ref) or
+[`algebraic_items`](@ref) would otherwise be allocated without the coupling
+entries:
+
+```julia
+pattern  = OperatorPattern(; integrators = (structural,))
+strategy = AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern)),
+                            SequentialScheduling(), SequentialCPUDevice())
+K = setup_operator(strategy, structural, dh)
+M = setup_operator(strategy, mass, dh)
+combine!(W, (K = K.J, M = M.A), (K = 1.0, M = 1 / c))
+```
+
+Both matrices carry the entries `structural`'s declarations imply. This holds
+for every matrix type a specification allocates and in either order of setup,
+since the object holds the description of the pattern and no matrix refers to
+another.
 
 The differentiated slot must carry a plain vector source. An
 [`AffineRate`](@ref) slot is reconstructed at gather time and frozen under AD,

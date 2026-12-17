@@ -442,6 +442,13 @@ function init_internal_jacobian_sparsity_pattern(engine)
     return sp
 end
 
+# The tail every workspace of the subdomain carries behind `celldofs`. A
+# struct-of-arrays device cache is one workspace, a CPU one a collection of them.
+_declared_global_dofs(sc::SubdomainCache) =
+    _declared_global_dofs(_first_workspace(sc.device_cache).dofs, sc.domain.sdh)
+_first_workspace(workspaces) = first(workspaces)
+_first_workspace(ws::AbstractWorkspace) = ws
+
 # Families that never own condensed internal state (facet items, transfer)
 # contribute no entries.
 _add_internal_jacobian_entries!(sp, sc, ivh) = nothing

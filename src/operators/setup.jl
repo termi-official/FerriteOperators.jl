@@ -1,59 +1,73 @@
 """
-    create_system_matrix(engine)
+    create_system_matrix(engine, integrator)
 
-Allocate the operator's global matrix over the sparsity pattern the strategy's
-operator specification declares ([`StandardOperatorSpecification`](@ref) →
+Allocate the global matrix of the operator of `integrator` on the
+[`OperatorPattern`](@ref) of the strategy's operator specification, as
+`matrix_type(strategy)` ([`StandardOperatorSpecification`](@ref) →
 `SparsityPattern`, [`BlockedOperatorSpecification`](@ref) →
-`BlockSparsityPattern`), as `matrix_type(strategy)`. The pattern is the union of
+`BlockSparsityPattern`). A specification without a pattern stands for
+`OperatorPattern(; integrators = (integrator,))`. The entries are added in the
+order
 
-- the entries the engine's items scatter into ([`add_item_entries!`](@ref)),
-- the `DofHandler`'s cell pattern and the specification's `algebraic_couplings`
-  and `constraint_handler`, through Ferrite's `add_sparsity_entries!`,
-- what the specification's `sparsity_entries` callable adds.
-
-The constraint handler contributes SPARSITY ENTRIES only; applying the
-constraints to the assembled system stays the caller's, through Ferrite's
-`apply!`/`apply_assemble!`.
+- the entries the declarations of the pattern's `integrators` imply
+  ([`add_declared_entries!`](@ref)),
+- the `DofHandler`'s cell pattern and the pattern's `algebraic_couplings` and
+  `constraint_handler`, through Ferrite's `add_sparsity_entries!`,
+- what the pattern's `entries` callable adds.
 """
-function create_system_matrix(engine)
+function create_system_matrix(engine, integrator)
     strategy, dh = engine.strategy, engine.dh
     spec = strategy.form.operator_specification
+    pattern = operator_pattern(spec, integrator)
+    assert_declarations_covered(pattern, integrator, dh)
     sp = init_operator_sparsity_pattern(spec, dh)
     # First, since Ferrite's constraint entries expand the entries already present.
-    add_item_entries!(sp, engine)
-    couplings = spec.algebraic_couplings
+    for declaring in pattern.integrators
+        add_declared_entries!(sp, declaring, dh)
+    end
+    couplings = pattern.algebraic_couplings
     # The `algebraic_couplings` keyword exists only on Ferrite versions with
     # mesh-free algebraic variables, so it is passed only when non-empty.
     if isempty(couplings)
-        add_sparsity_entries!(sp, dh, spec.constraint_handler)
+        add_sparsity_entries!(sp, dh, pattern.constraint_handler)
     else
-        add_sparsity_entries!(sp, dh, spec.constraint_handler; algebraic_couplings = couplings)
+        add_sparsity_entries!(sp, dh, pattern.constraint_handler; algebraic_couplings = couplings)
     end
-    _add_declared_entries!(spec.sparsity_entries, sp, dh)
+    # Last, so it unions with the cell pattern rather than replacing it.
+    pattern.entries === nothing || pattern.entries(sp, dh)
     return allocate_operator_matrix(strategy.device, matrix_type(strategy), sp)
 end
+
+operator_pattern(spec, integrator) =
+    spec.pattern === nothing ? OperatorPattern(; integrators = (integrator,)) : spec.pattern
+
 create_system_vector(strategy, dh) = allocate_vector(strategy.device, dh)
 
-# Added last, so it unions with the cell pattern rather than replacing it.
-_add_declared_entries!(::Nothing, sp, dh) = sp
-_add_declared_entries!(f, sp, dh) = (f(sp, dh); sp)
-
 """
-    add_item_entries!(sp, engine)
+    add_declared_entries!(sp, integrator, dh)
 
-Add the entries the engine's items scatter into and the `DofHandler`'s cell
-pattern does not carry: the block over `[celldofs; tail]` of every cell and
-facet item whose subdomain declares a tail ([`global_dofs`](@ref),
-[`facet_item_global_dofs`](@ref)), and the block over the dofs of every
-algebraic item ([`algebraic_items`](@ref)).
+Add the entries the declarations of `integrator` imply and the `DofHandler`'s
+cell pattern does not carry: the block over `[celldofs; tail]` of every cell of
+a subdomain declaring [`global_dofs`](@ref) and of every facet item of a
+subdomain declaring [`facet_item_global_dofs`](@ref), and the block over the
+dofs of every algebraic item ([`algebraic_items`](@ref)). The declarations are
+validated as they are for assembly.
 """
-function add_item_entries!(sp, engine)
+function add_declared_entries!(sp, integrator, dh)
     # A tail dof couples to every item of its subdomain. Its row is collected
     # and added in ascending order: a sorted insert per entry is quadratic in
     # the row length.
     tail_rows = Dict{Int, BitVector}()
-    for sc in engine.subdomain_caches
-        _add_item_entries!(sp, tail_rows, engine.dh, sc)
+    for (index, sdh) in enumerate(dh.subdofhandlers)
+        _collect_tail_rows!(tail_rows, index, sdh, sdh.cellset, global_dofs(integrator, sdh), "global_dofs")
+        tail, declared = facet_item_global_dofs(integrator, sdh), facet_items(integrator, sdh)
+        (isempty(tail) || isempty(declared)) && continue
+        items = resolve_facet_items(index, sdh, declared)
+        _collect_tail_rows!(tail_rows, index, sdh, (item.cellid for item in items), tail, "facet_item_global_dofs")
+    end
+    for term in algebraic_terms(integrator, dh),
+            dofs in resolve_algebraic_items(algebraic_items(term, dh), ndofs(dh)), row in dofs, col in dofs
+        Ferrite.add_entry!(sp, row, col)
     end
     for (tail_dof, coupled) in tail_rows, dof in findall(coupled)
         Ferrite.add_entry!(sp, tail_dof, dof)
@@ -62,27 +76,44 @@ function add_item_entries!(sp, engine)
     return sp
 end
 
-_add_item_entries!(sp, tail_rows, dh, sc) = nothing
-_add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:AssemblyDomain}) =
-    _collect_tail_rows!(tail_rows, dh, sc.domain.sdh.cellset, _declared_global_dofs(sc))
-_add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:FacetItemDomain}) =
-    _collect_tail_rows!(tail_rows, dh, (item.cellid for item in sc.domain.items), _declared_global_dofs(sc))
-function _add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:AlgebraicDomain})
-    for dofs in sc.domain.items, row in dofs, col in dofs
-        Ferrite.add_entry!(sp, row, col)
+# The entries `add_declared_entries!` adds, collected instead of added to a pattern.
+struct DeclaredEntries
+    entries::Set{Tuple{Int, Int}}
+end
+DeclaredEntries() = DeclaredEntries(Set{Tuple{Int, Int}}())
+Ferrite.add_entry!(declared::DeclaredEntries, row::Int, col::Int) = push!(declared.entries, (row, col))
+
+"""
+    assert_declarations_covered(pattern, integrator, dh)
+
+Reject an operator of `integrator` on `pattern` when the declarations of
+`integrator` imply entries ([`add_declared_entries!`](@ref)) that those of the
+integrators the pattern lists do not. An integrator the pattern lists and one
+declaring nothing pass without the entries being compared.
+"""
+function assert_declarations_covered(pattern::OperatorPattern, integrator, dh)
+    any(listed -> listed === integrator, pattern.integrators) && return nothing
+    own = add_declared_entries!(DeclaredEntries(), integrator, dh).entries
+    isempty(own) && return nothing
+    covered = DeclaredEntries()
+    for listed in pattern.integrators
+        add_declared_entries!(covered, listed, dh)
     end
-    return nothing
+    missing_entries = setdiff(own, covered.entries)
+    isempty(missing_entries) && return nothing
+    throw(ArgumentError(
+        "$(nameof(typeof(integrator))) declares $(length(missing_entries)) matrix entries that its " *
+        "operator's pattern does not carry, the entry $(minimum(missing_entries)) among them. The " *
+        "pattern is exactly what the `OperatorPattern` describes: the operator's own integrator is " *
+        "not added to it, and the declarations (`global_dofs`, `facet_item_global_dofs`, " *
+        "`algebraic_items`) of the integrators it lists do not imply these entries. List this " *
+        "integrator in the pattern, `OperatorPattern(; integrators = (..., integrator))`."))
 end
 
-# The tail every workspace of the subdomain carries behind `celldofs`. A
-# struct-of-arrays device cache is one workspace, a CPU one a collection of them.
-_declared_global_dofs(sc::SubdomainCache) =
-    _declared_global_dofs(_first_workspace(sc.device_cache).dofs, sc.domain.sdh)
-_first_workspace(workspaces) = first(workspaces)
-_first_workspace(ws::AbstractWorkspace) = ws
-
-function _collect_tail_rows!(tail_rows, dh, cells, tail)
+function _collect_tail_rows!(tail_rows, index, sdh, cells, tail, declaration)
     isempty(tail) && return nothing
+    dh = sdh.dh
+    _validate_global_dofs(index, sdh, tail, ndofs(dh), declaration)
     coupled = falses(ndofs(dh))
     dofs = Int[]
     for cellid in cells
@@ -431,8 +462,8 @@ function _assert_device_specification(device, spec, integrator)
     spec isa BlockedOperatorSpecification && throw(ArgumentError(
         "$dev does not support `BlockedOperatorSpecification`: Ferrite ships no device " *
         "`BlockAssembler`. Use a `StandardOperatorSpecification`, naming the device matrix type."))
-    spec.constraint_handler === nothing || throw(ArgumentError(
-        "$dev does not support a `constraint_handler` on the operator specification. Allocate " *
+    (spec.pattern === nothing || spec.pattern.constraint_handler === nothing) || throw(ArgumentError(
+        "$dev does not support a `constraint_handler` on the operator pattern. Allocate " *
         "the operator without one and apply the constraints yourself — Ferrite's `apply!` takes " *
         "a device constraint handler (`adapt(backend, ch)`)."))
     _assert_device_matrix_type(device, spec.matrix_type)
@@ -709,12 +740,12 @@ through [`foreach_patch`](@ref).
 function setup_operator(strategy::AbstractAssemblyStrategy, integrator::AbstractBilinearIntegrator, dh::AbstractDofHandler;
         slots = (:u,), requests::Tuple = (), ad_backend = ForwardDiffAD())
     engine = setup_engine(strategy, integrator, dh; slots, requests, ad_backend)
-    A      = bilinear_operator_matrix(engine, dh)
+    A      = bilinear_operator_matrix(engine, integrator, dh)
     return BilinearFerriteOperator(A, engine, integrator)
 end
 
 """
-    bilinear_operator_matrix(engine, dh)
+    bilinear_operator_matrix(engine, integrator, dh)
 
 The MATRIX a bilinear operator holds, which the resolved element caches'
 [`element_matrix_structure`](@ref) decides: the sparse matrix over the declared
@@ -727,21 +758,21 @@ One operator holds ONE matrix, so subdomains declaring different structures are
 refused here rather than silently assembling a diagonal term into a sparse
 matrix (or losing the off-diagonal of a dense one).
 """
-function bilinear_operator_matrix(engine::AssemblyEngine, dh::AbstractDofHandler)
+function bilinear_operator_matrix(engine::AssemblyEngine, integrator, dh::AbstractDofHandler)
     structures = [element_matrix_structure(sc.domain.element)
                   for sc in engine.subdomain_caches if sc.contributes]
-    isempty(structures) && return create_system_matrix(engine)
+    isempty(structures) && return create_system_matrix(engine, integrator)
     allequal(map(typeof, structures)) || throw(ArgumentError(
         "The subdomains of this operator declare " *
         "$(join(unique(map(s -> string(nameof(typeof(s)), "()"), structures)), " and ")) " *
         "through `element_matrix_structure`. One operator holds ONE matrix, and a diagonal store " *
         "has no room for a dense term's off-diagonal — assemble the terms as separate operators."))
-    return _bilinear_operator_matrix(first(structures), engine, dh)
+    return _bilinear_operator_matrix(first(structures), engine, integrator, dh)
 end
 
-_bilinear_operator_matrix(::DenseElementMatrix, engine, dh) = create_system_matrix(engine)
+_bilinear_operator_matrix(::DenseElementMatrix, engine, integrator, dh) = create_system_matrix(engine, integrator)
 
-function _bilinear_operator_matrix(::DiagonalElementMatrix, engine, dh)
+function _bilinear_operator_matrix(::DiagonalElementMatrix, engine, integrator, dh)
     spec = operator_specification(engine.strategy.form)
     spec isa BlockedOperatorSpecification && throw(ArgumentError(
         "A `DiagonalElementMatrix` operator's matrix IS its diagonal vector, so a " *
@@ -766,7 +797,7 @@ _reject_blocked_specification(strategy) = nothing
 function setup_operator(strategy::AbstractAssemblyStrategy, integrator::AbstractNonlinearIntegrator, dh::AbstractDofHandler;
         slots = (:u,), requests::Tuple = (), ad_backend = ForwardDiffAD())
     engine = setup_engine(strategy, integrator, dh; slots, requests, ad_backend)
-    J      = create_system_matrix(engine)
+    J      = create_system_matrix(engine, integrator)
     return LinearizedFerriteOperator(J, engine, integrator)
 end
 

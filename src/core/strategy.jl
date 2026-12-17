@@ -1,87 +1,104 @@
 """
-    StandardOperatorSpecification(; algebraic_couplings = (), constraint_handler = nothing,
-                                    matrix_type = nothing, sparsity_entries = nothing)
+    OperatorPattern(; integrators = (), algebraic_couplings = (), constraint_handler = nothing,
+                      entries = nothing)
 
-The operator's global matrix as a monolithic sparse matrix over the pattern
-[`create_system_matrix`](@ref) builds (the zero-argument form is
-[`FullAssembly`](@ref)'s default).
+The sparsity pattern of the operators set up with it over one `DofHandler`. It
+holds the description of the pattern and no built pattern: the `DofHandler`'s
+cell pattern plus
 
-The entries the integrator's declarations imply are part of the pattern: the
-block over `[celldofs; tail]` of every cell of a subdomain declaring
-[`global_dofs`](@ref) and of every facet item of one declaring
-[`facet_item_global_dofs`](@ref), and the block over the dofs of every
-algebraic item ([`algebraic_items`](@ref)). That is dense per item: an item
-whose kernel fills only part of its block still gets all of it, and the tail
-being the subdomain's, a facet item of one composed term also gets the entries
-to the dofs another term declares there.
-
-The declarations [`BlockedOperatorSpecification`](@ref) shares add to it:
-
+- `integrators` — the entries the declarations of every listed integrator imply:
+  the block over `[celldofs; tail]` of every cell of a subdomain declaring
+  [`global_dofs`](@ref) and of every facet item of one declaring
+  [`facet_item_global_dofs`](@ref), and the block over the dofs of every
+  algebraic item ([`algebraic_items`](@ref)). That is dense per item: an item
+  whose kernel fills only part of its block still gets all of it, and the tail
+  being the subdomain's, a facet item of one composed term also gets the entries
+  to the dofs another term declares there.
 - `algebraic_couplings` — Ferrite coupling descriptors (`CellCoupling`,
-  `FacetCoupling`, `AlgebraicCoupling`), added to the pattern.
-- `constraint_handler` — sparsity room for the constraint entries
+  `FacetCoupling`, `AlgebraicCoupling`).
+- `constraint_handler` — room for the constraint entries
   (`add_constraint_entries!`). Applying the constraints stays the caller's,
   through Ferrite's `apply!`/`apply_assemble!`.
-- `sparsity_entries` — a callable `f(sp, dh)` run on the pattern after the
-  entries above, for the coupling a downstream ITEM FAMILY introduces and
-  neither the `DofHandler`'s cell pattern nor the declarations carry: an item
-  spanning two cells (an interface/DG traversal, [`item_provider`](@ref))
-  scatters a block indexed by the dofs of BOTH. `nothing` (the default) adds
-  none:
+- `entries` — a callable `f(sp, dh)` run on the pattern after the entries above,
+  for the coupling a downstream item family introduces and neither the cell
+  pattern nor the declarations carry: an item spanning two cells (an
+  interface/DG traversal, [`item_provider`](@ref)) scatters a block indexed by
+  the dofs of both.
 
-      sparsity_entries = (sp, dh) -> Ferrite.add_interface_entries!(
+      entries = (sp, dh) -> Ferrite.add_interface_entries!(
           sp, dh, nothing; topology = ExclusiveTopology(get_grid(dh)))
 
-  It is re-run for every matrix allocated under this specification (the
-  operator's own, and the ones [`allocate_components`](@ref) and
-  [`StageBlockOperator`](@ref) build beside it), so it must be a pure
-  entry-adding function and not a pre-built pattern to hand out.
+  It runs for every matrix allocated on the pattern, so it must be a pure
+  entry-adding function.
+
+Operators share a pattern by holding the same object, and their matrices then
+have identical patterns in whatever matrix type their specifications name:
+
+    pattern  = OperatorPattern(; integrators = (structural,))
+    strategy = AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern)),
+                                SequentialScheduling(), SequentialCPUDevice())
+    K = setup_operator(strategy, structural, dh)
+    M = setup_operator(strategy, mass, dh)
+
+The pattern is exactly what the object describes. An operator's own integrator
+is not added to it, and setting up an operator whose integrator declares entries
+the listed integrators do not imply is an error.
+"""
+mutable struct OperatorPattern{I, C, CH, E}
+    const integrators::I
+    const algebraic_couplings::C
+    const constraint_handler::CH
+    const entries::E
+end
+OperatorPattern(; integrators = (), algebraic_couplings = (), constraint_handler = nothing, entries = nothing) =
+    OperatorPattern(integrators, algebraic_couplings, constraint_handler, entries)
+
+"""
+    StandardOperatorSpecification(; pattern = nothing, matrix_type = nothing)
+
+The operator's global matrix as a monolithic sparse matrix (the zero-argument
+form is [`FullAssembly`](@ref)'s default).
+
+- `pattern` — the [`OperatorPattern`](@ref) the matrix is allocated on. With
+  `nothing` (the default) the operator has a pattern of its own,
+  `OperatorPattern(; integrators = (integrator,))` of its integrator.
 - `matrix_type` — the concrete matrix type to allocate, `nothing` (the default)
   meaning `SparseMatrixCSC{value_type(device), index_type(device)}`. Naming one
-  is what a DEVICE matrix takes: this package depends on no GPU vendor package,
+  is what a device matrix takes: this package depends on no GPU vendor package,
   so the user loads it and names the type
   (`StandardOperatorSpecification(; matrix_type = CuSparseMatrixCSC{Float32, Int32})`),
-  exactly as [`BlockedOperatorSpecification`](@ref) does for its block storage.
-  The pattern stays this package's. Its element type must be the device's
-  `value_type`, and Ferrite must have a `start_assemble` method for it — both
-  checked at setup.
+  as [`BlockedOperatorSpecification`](@ref) does for its block storage. Its
+  element type must be the device's `value_type`, and Ferrite must have a
+  `start_assemble` method for it; both are checked at setup.
 """
-struct StandardOperatorSpecification{C, CH, MT, SE}
-    algebraic_couplings::C
-    constraint_handler::CH
+struct StandardOperatorSpecification{P <: Union{Nothing, OperatorPattern}, MT}
+    pattern::P
     matrix_type::MT
-    sparsity_entries::SE
 end
-StandardOperatorSpecification(; algebraic_couplings = (), constraint_handler = nothing,
-        matrix_type = nothing, sparsity_entries = nothing) =
-    StandardOperatorSpecification(algebraic_couplings, constraint_handler, matrix_type, sparsity_entries)
+StandardOperatorSpecification(; pattern = nothing, matrix_type = nothing) =
+    StandardOperatorSpecification(pattern, matrix_type)
 
 """
-    BlockedOperatorSpecification(block_sizes, matrix_type; algebraic_couplings = (),
-                                 constraint_handler = nothing, sparsity_entries = nothing)
+    BlockedOperatorSpecification(block_sizes, matrix_type; pattern = nothing)
 
 The operator's global matrix as a `BlockMatrix` over the row/column split
-`block_sizes`, allocated from a `BlockSparsityPattern` and the same pattern
-declarations as [`StandardOperatorSpecification`](@ref). `matrix_type` is
-REQUIRED: this package depends on neither BlockArrays nor SparseMatricesCSR, so
-the user loads them and names the type
+`block_sizes`, allocated from a `BlockSparsityPattern` over `pattern`, the
+[`OperatorPattern`](@ref) [`StandardOperatorSpecification`](@ref) takes.
+`matrix_type` is required: this package depends on neither BlockArrays nor
+SparseMatricesCSR, so the user loads them and names the type
 (`BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}}`).
 
 The residual stays a plain `Vector` — Ferrite's `BlockAssembler` takes a
 non-blocked `f`. A LINEAR operator holds no matrix, so a blocked specification
 on one is rejected at setup.
 """
-struct BlockedOperatorSpecification{B, MT, C, CH, SE}
+struct BlockedOperatorSpecification{B, MT, P <: Union{Nothing, OperatorPattern}}
     block_sizes::B
     matrix_type::MT
-    algebraic_couplings::C
-    constraint_handler::CH
-    sparsity_entries::SE
+    pattern::P
 end
-BlockedOperatorSpecification(block_sizes, matrix_type::Type;
-        algebraic_couplings = (), constraint_handler = nothing, sparsity_entries = nothing) =
-    BlockedOperatorSpecification(block_sizes, matrix_type, algebraic_couplings, constraint_handler,
-                                 sparsity_entries)
+BlockedOperatorSpecification(block_sizes, matrix_type::Type; pattern = nothing) =
+    BlockedOperatorSpecification(block_sizes, matrix_type, pattern)
 
 """
     AbstractAssemblyStrategy
@@ -861,7 +878,7 @@ n_workers(::KernelAbstractionsDevice{<:Any, <:Any, <:Any, CooperativeElement}, p
 ####################################
 
 matrix_type(strategy::AssemblyStrategy) = matrix_type(strategy.device, strategy.form.operator_specification)
-matrix_type(device::AbstractDevice, ::StandardOperatorSpecification{<:Any, <:Any, Nothing}) =
+matrix_type(device::AbstractDevice, ::StandardOperatorSpecification{<:Union{Nothing, OperatorPattern}, Nothing}) =
     SparseMatrixCSC{value_type(device), index_type(device)}
 # A spec that names its own type wins: block and entry storage (blocked) and
 # device residency (standard) are the user's choice, and this package carries
