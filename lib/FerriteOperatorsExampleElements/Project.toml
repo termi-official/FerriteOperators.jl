@@ -1,6 +1,6 @@
 name = "FerriteOperatorsExampleElements"
 uuid = "465fd1ee-fdf1-4c5c-a097-38ab1ffcf927"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Dennis Ogiermann <termi-official@users.noreply.github.com> and contributors"]
 
 [deps]
@@ -12,7 +12,7 @@ Tensors = "48a634ad-e948-5137-8d70-aa71f2a747f4"
 
 [compat]
 Ferrite = "1.6"
-FerriteOperators = "0.6"
+FerriteOperators = "0.5, 0.6"
 LinearAlgebra = "1.10.0"
 Pkg = "1.10"
 StaticArrays = "1.9.13"
