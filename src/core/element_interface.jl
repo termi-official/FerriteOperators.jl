@@ -174,11 +174,12 @@ space. The local system is then, by contract,
     [ celldofs(cell) ; the declared global dofs, in declaration order ]
 
 so the tail occupies [`global_dof_range`](@ref), which an element cache
-resolves once in `setup_element_cache` and stores — the framework passes no
-extra channel, and `CellArgs`/`FacetArgs` stay at their four fields. The
-engine sizes `Ke`/`re`/the slot buffers to the augmented length and scatters
-through the augmented dof vector; the AD fallback differentiates the full
-augmented system.
+resolves once in `setup_element_cache` and stores. Composed with terms that
+declare other dofs, the cache is handed its positions instead
+([`with_global_dof_positions`](@ref)). `CellArgs`/`FacetArgs` stay at their
+four fields. The engine sizes `Ke`/`re`/the slot buffers to the augmented
+length and scatters through the augmented dof vector; the AD fallback
+differentiates the full augmented system.
 
 One restriction, raised at setup and shared with
 [`facet_item_global_dofs`](@ref): a declaration excludes
@@ -186,22 +187,52 @@ One restriction, raised at setup and shared with
 coloring, so the parallel route is atomic scatter under
 [`SequentialScheduling`](@ref).
 
-The sparsity entries for the resulting coupling are NOT inferred: which items
-couple to the dofs is the user's Ferrite coupling descriptor, passed through
-[`StandardOperatorSpecification`](@ref)/[`BlockedOperatorSpecification`](@ref).
-A missing descriptor surfaces as Ferrite's missing-sparsity-entry error on the
-first assembly.
+The sparsity entries of every cell's `[celldofs; declared dofs]` block are part
+of the operator's pattern ([`StandardOperatorSpecification`](@ref)).
 """
 global_dofs(integrator, sdh) = ()
 
 """
     global_dof_range(integrator, sdh) -> UnitRange{Int}
 
-Where the dofs [`global_dofs`](@ref) declares sit in the element-local system:
-`ndofs_per_cell(sdh) .+ (1:length(global_dofs(integrator, sdh)))`. The local
-layout is a contract, and this is the one place that spells it.
+Where the dofs [`global_dofs`](@ref) declares sit in the local system
+`[celldofs(cell); global_dofs(integrator, sdh)]`:
+`ndofs_per_cell(sdh) .+ (1:length(global_dofs(integrator, sdh)))`. A
+sub-integrator of a composite whose terms declare other dofs shares a longer
+tail, and its cache is told where its own sit
+([`with_global_dof_positions`](@ref)).
 """
 global_dof_range(integrator, sdh) = ndofs_per_cell(sdh) .+ (1:length(global_dofs(integrator, sdh)))
+
+"""
+    with_global_dof_positions(cache, positions::Vector{Int}) -> cache
+
+`cache` with the local indices of its global dofs replaced by `positions`: one
+per dof its integrator declares ([`global_dofs`](@ref) for an element cache,
+[`facet_item_global_dofs`](@ref) for a facet-item cache), in declaration order.
+
+A cache resolves these indices from its own integrator's declaration
+([`global_dof_range`](@ref), [`facet_item_global_dof_range`](@ref)). In a
+composite whose sub-integrators declare different dofs the tail of the local
+system is the union of the declarations, and the composite calls this at setup
+for every cache whose dofs sit elsewhere in it:
+
+    FerriteOperators.with_global_dof_positions(c::MyCache, positions) =
+        MyCache(c.fv, c.range_u, positions)
+
+There is no default: such a cache without the method is a setup error.
+"""
+function with_global_dof_positions(cache, positions)
+    throw(ArgumentError(
+        "$(nameof(typeof(cache))) is composed with terms declaring other global dofs, which puts " *
+        "its own at the local indices $(positions) instead of where its integrator's declaration " *
+        "alone has them. Implement `with_global_dof_positions(cache, positions)`, or assemble " *
+        "the term as its own operator."))
+end
+
+# A cache resolved its global dofs at `own`; the composed local system has them at `positions`.
+_at_positions(cache, positions, own) =
+    positions == own ? cache : with_global_dof_positions(cache, collect(Int, positions))
 
 """
     reinit_values!(cache, cell)
@@ -352,8 +383,11 @@ function evaluate_cell_functional end
     get_number_of_internal_dofs_per_element(integrator, cache, sdh) -> AbstractVector{Int}
 
 Number of condensed internal dofs each cell of `sdh` owns, in `sdh.cellset`
-order. Queried once at setup to build the [`InternalVariableHandler`](@ref);
-there is no fallback, so only condensed elements implement it.
+order, asked of the integrator [`cell_term`](@ref) pairs with `cache`: under a
+router the sub-integrator claiming `sdh`, under a composite the one
+sub-integrator with a cell cache there. Queried at setup to build the
+[`InternalVariableHandler`](@ref); there is no fallback, so only condensed
+elements implement it.
 """
 function get_number_of_internal_dofs_per_element end
 
@@ -364,6 +398,7 @@ provides_analytic(::Type{EmptyVolumetricElementCache}, kind) = true
 Ferrite.getnquadpoints(::EmptyVolumetricElementCache) = 0
 reinit_values!(::EmptyVolumetricElementCache, cell) = nothing
 evaluate_cell_functional(kind, ::EmptyVolumetricElementCache, args) = nothing
+with_global_dof_positions(cache::EmptyVolumetricElementCache, positions) = cache
 
 """
     setup_element_cache(integrator, sdh)
@@ -387,6 +422,19 @@ function setup_element_cache(integrator, sdh)
         "Implement `setup_element_cache(integrator, sdh)` (return `EmptyVolumetricElementCache()` " *
         "explicitly if the integrator has no volumetric term)."))
 end
+
+"""
+    cell_term(integrator, sdh, positions) -> (integrator, cache)
+
+The cell cache of `sdh`, with the integrator its hooks are asked with
+([`get_number_of_internal_dofs_per_element`](@ref)). A router answers with its
+sub-integrator's. A composite answers with that of its one sub-integrator
+having a cell cache on `sdh`, and with itself and the composed cache where
+several have one. `positions` are the local indices of the dofs `integrator`
+declares through [`global_dofs`](@ref).
+"""
+cell_term(integrator, sdh, positions) =
+    (integrator, _at_positions(setup_element_cache(integrator, sdh), positions, global_dof_range(integrator, sdh)))
 
 """
 Supertype for all caches to integrate over surfaces.
@@ -428,6 +476,7 @@ function evaluate_facet_functional end
 struct EmptySurfaceElementCache <: AbstractSurfaceElementCache end
 assemble_facet!(req::AbstractAssemblyRequest, ::EmptySurfaceElementCache, args, local_facet_index::Int) = nothing
 evaluate_facet_functional(kind, ::EmptySurfaceElementCache, args, local_facet_index::Int) = nothing
+with_global_dof_positions(cache::EmptySurfaceElementCache, positions) = cache
 
 """
     facet_items(integrator, sdh) -> iterable of FacetIndex
@@ -466,6 +515,11 @@ function setup_facet_item_cache(integrator, sdh)
         "declared facet of the subdomain."))
 end
 
+# The facet-item cache of `sdh` with the dofs `integrator` declares through
+# `facet_item_global_dofs` at the local indices `positions`.
+facet_item_cache(integrator, sdh, positions) =
+    _at_positions(setup_facet_item_cache(integrator, sdh), positions, facet_item_global_dof_range(integrator, sdh))
+
 """
     facet_item_global_dofs(integrator, sdh) -> AbstractVector{Int}
 
@@ -479,14 +533,14 @@ defaults to `()`. The local system is
 Each family sizes its own local system from its OWN declaration, which is what
 this hook buys over declaring [`global_dofs`](@ref): the facet items'
 `Ke`/`re`/slot buffers and their scatter are augmented, the subdomain's CELL
-sweep stays in the pure field space. The coupling sparsity can then be declared
-over the tying facets alone (Ferrite's `FacetCoupling`) instead of every cell of
-the subdomain, and a condensed volumetric element may sit beside the tying term
-— the rejection in [`ADElementCache`](@ref) applies to the cell declaration.
+sweep stays in the pure field space. The coupling sparsity is then that of the
+facet items alone instead of every cell of the subdomain, and a condensed
+volumetric element may sit beside the tying term — the rejection in
+[`ADElementCache`](@ref) applies to the cell declaration.
 
-The restrictions of [`global_dofs`](@ref) hold here too: the declaration
-excludes [`ColoredScheduling`](@ref), and the sparsity entries are the caller's
-coupling descriptor, never inferred.
+As for [`global_dofs`](@ref), the declaration excludes
+[`ColoredScheduling`](@ref), and the entries of every facet item's
+`[celldofs; declared dofs]` block are part of the operator's pattern.
 """
 facet_item_global_dofs(integrator, sdh) = ()
 
@@ -495,7 +549,8 @@ facet_item_global_dofs(integrator, sdh) = ()
 
 Where [`facet_item_global_dofs`](@ref) sits in a facet item's local system, the
 [`global_dof_range`](@ref) counterpart: a facet item's local system is its
-owning cell's, so the tail starts after `ndofs_per_cell(sdh)` here as well.
+owning cell's, so the tail starts after `ndofs_per_cell(sdh)` here as well, and
+a composite moves it the same way ([`with_global_dof_positions`](@ref)).
 """
 facet_item_global_dof_range(integrator, sdh) =
     ndofs_per_cell(sdh) .+ (1:length(facet_item_global_dofs(integrator, sdh)))
@@ -520,13 +575,30 @@ dofs themselves (in bounds, and unique within an item). Dofs shared BETWEEN
 items are the normal case; [`AlgebraicItems`](@ref) derives the partition from
 that.
 
-The sparsity entries are not inferred from this declaration: which dofs couple
-is the caller's Ferrite coupling descriptor (`AlgebraicCoupling`), passed
-through
-[`StandardOperatorSpecification`](@ref)/[`BlockedOperatorSpecification`](@ref),
+The entries between the dofs of one item are part of the operator's pattern,
 exactly as for [`global_dofs`](@ref).
 """
 algebraic_items(integrator, dh) = ()
+
+"""
+    algebraic_terms(integrator, dh) -> Tuple
+
+The integrators whose [`algebraic_items`](@ref) declarations the operator
+carries: `integrator` and every integrator it wraps ([`subintegrators`](@ref)),
+where they declare items. Each is served by its own
+[`setup_algebraic_cache`](@ref) cache and swept on its own.
+
+Items of different terms may differ in size and share dofs. Terms are swept one
+after the other, so such a dof is safe under every scheduling.
+"""
+function algebraic_terms(integrator, dh)
+    subjects = declaration_subjects(integrator)
+    foreach(subject -> validate_algebraic_terms(subject, dh), subjects)
+    return Tuple(subject for subject in subjects if !isempty(algebraic_items(subject, dh)))
+end
+
+# Where a wrapper rejects algebraic terms among its sub-integrators that it cannot carry.
+validate_algebraic_terms(integrator, dh) = nothing
 
 """
     setup_algebraic_cache(integrator, dh) -> cache
@@ -551,7 +623,8 @@ end
 
 Number of condensed internal dofs each item of `items` owns, in declaration
 order — the [`get_number_of_internal_dofs_per_element`](@ref) counterpart for
-the algebraic-item family. Queried once at setup, only when
+the algebraic-item family, asked of the [`algebraic_terms`](@ref) member that
+declared them. Queried once at setup, only when
 [`has_internal_state`](@ref) holds for `cache`, to build the item block of the
 [`InternalVariableHandler`](@ref) (`[ū | q_cells | q_items]`). Every entry
 must be equal: the uniform-item-size rule that keeps local buffers fixed-size
@@ -589,17 +662,30 @@ algebraic items.
 evaluate_algebraic_functional(kind, cache, args) = nothing
 
 ####################################
-## Declaration subjects
+## Wrapping integrators
 ####################################
 
-# Every integrator that answers a declaration hook ([`global_dofs`](@ref),
-# [`facet_items`](@ref), [`facet_item_global_dofs`](@ref),
-# [`algebraic_items`](@ref)) for one operator: the integrator itself and, through
-# the wrappers that forward the hooks with the engine's own arguments, their
-# sub-integrators. `assert_declaration_signatures` is the consumer, and a
-# wrapper's forwarding method is the reason it needs the list: that method is
-# itself correctly specialized on the wrapper type, so the wrapper alone would
-# answer the signature probe for every inner standing behind it — the same
-# reason `validate_element_cache` recurses into a composite's inners rather than
-# trusting the blanket fan-out method.
-_declaration_subjects!(subjects, integrator) = push!(subjects, integrator)
+"""
+    subintegrators(integrator) -> iterable
+
+The integrators `integrator` wraps and answers its declaration hooks out of;
+`()` for an integrator that wraps none. A wrapper states its structure here and
+nowhere else:
+
+    FerriteOperators.subintegrators(m::MyWrapper) = (m.inner,)
+
+The [`algebraic_items`](@ref) of what it names are then terms of the operator
+([`algebraic_terms`](@ref)), and their declaration hooks are signature-checked
+beside the wrapper's own ([`assert_declaration_signatures`](@ref)). The hooks
+asked per subdomain ([`global_dofs`](@ref), [`facet_items`](@ref),
+[`setup_element_cache`](@ref), …) stay the wrapper's to answer.
+"""
+subintegrators(integrator) = ()
+
+# Every integrator that answers a declaration hook for one operator:
+# `integrator` and what it wraps, a wrapper ahead of its sub-integrators. A
+# wrapper's forwarding method is correctly specialized on the wrapper type, so
+# the wrapper alone would answer `assert_declaration_signatures`' probe for
+# every inner standing behind it.
+declaration_subjects(integrator) =
+    Any[integrator, (subject for sub in subintegrators(integrator) for subject in declaration_subjects(sub))...]

@@ -195,6 +195,12 @@ FerriteOperators.facet_item_global_dofs(::DriftProbe{:correct}, ::SubDofHandler)
 FerriteOperators.algebraic_items(::DriftProbe{:correct}, ::DofHandler) = ()
 FerriteOperators.item_families(::DriftProbe{:correct}, ::DofHandler) = (CellFamily(),)
 
+# A downstream wrapper: `subintegrators` is all it says about its structure.
+struct WrappedProbe{I} <: AbstractNonlinearIntegrator
+    inner::I
+end
+FerriteOperators.subintegrators(m::WrappedProbe) = (m.inner,)
+
 @testset "Declaration-hook signature drift" begin
     (; dh, qrc, strategy) = scalar_quad_testbed((3, 2))
     probe(hook) = DriftProbe{hook}(qrc)
@@ -240,7 +246,8 @@ FerriteOperators.item_families(::DriftProbe{:correct}, ::DofHandler) = (CellFami
             Dict{String, AbstractNonlinearIntegrator}(string(i) => sub for (i, sub) in enumerate(subs)))
         for wrapped in (NonlinearCompositeIntegrator(plain, drifted),
                         routed(plain, drifted),
-                        routed(NonlinearCompositeIntegrator(plain, drifted)))
+                        routed(NonlinearCompositeIntegrator(plain, drifted)),
+                        WrappedProbe(drifted))
             err = @test_throws ArgumentError check(wrapped)
             @test occursin("DriftProbe{:facet_items} has a method", err.value.msg)
         end
@@ -249,6 +256,7 @@ FerriteOperators.item_families(::DriftProbe{:correct}, ::DofHandler) = (CellFami
         @test check(NonlinearCompositeIntegrator(plain, correct)) === nothing
         @test check(routed(plain, correct)) === nothing
         @test check(routed(NonlinearCompositeIntegrator(plain, correct))) === nothing
+        @test check(WrappedProbe(correct)) === nothing
     end
 end
 

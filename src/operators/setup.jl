@@ -1,24 +1,26 @@
 """
-    create_system_matrix(strategy, dh)
+    create_system_matrix(engine)
 
 Allocate the operator's global matrix over the sparsity pattern the strategy's
 operator specification declares ([`StandardOperatorSpecification`](@ref) →
 `SparsityPattern`, [`BlockedOperatorSpecification`](@ref) →
-`BlockSparsityPattern`), with entries added by Ferrite's
-`add_sparsity_entries!` from the specification's `algebraic_couplings` and
-`constraint_handler`, then by the specification's `sparsity_entries` callable —
-the coupling an item family introduces and the handler's cell pattern does not
-carry — allocated as `matrix_type(strategy)`.
+`BlockSparsityPattern`), as `matrix_type(strategy)`. The pattern is the union of
+
+- the entries the engine's items scatter into ([`add_item_entries!`](@ref)),
+- the `DofHandler`'s cell pattern and the specification's `algebraic_couplings`
+  and `constraint_handler`, through Ferrite's `add_sparsity_entries!`,
+- what the specification's `sparsity_entries` callable adds.
 
 The constraint handler contributes SPARSITY ENTRIES only; applying the
 constraints to the assembled system stays the caller's, through Ferrite's
 `apply!`/`apply_assemble!`.
 """
-create_system_matrix(strategy, dh) = _create_system_matrix(strategy, strategy.form.operator_specification, dh)
-create_system_vector(strategy, dh) = allocate_vector(strategy.device, dh)
-
-function _create_system_matrix(strategy, spec, dh)
+function create_system_matrix(engine)
+    strategy, dh = engine.strategy, engine.dh
+    spec = strategy.form.operator_specification
     sp = init_operator_sparsity_pattern(spec, dh)
+    # First, since Ferrite's constraint entries expand the entries already present.
+    add_item_entries!(sp, engine)
     couplings = spec.algebraic_couplings
     # The `algebraic_couplings` keyword exists only on Ferrite versions with
     # mesh-free algebraic variables, so it is passed only when non-empty.
@@ -30,10 +32,73 @@ function _create_system_matrix(strategy, spec, dh)
     _add_declared_entries!(spec.sparsity_entries, sp, dh)
     return allocate_operator_matrix(strategy.device, matrix_type(strategy), sp)
 end
+create_system_vector(strategy, dh) = allocate_vector(strategy.device, dh)
 
 # Added last, so it unions with the cell pattern rather than replacing it.
 _add_declared_entries!(::Nothing, sp, dh) = sp
 _add_declared_entries!(f, sp, dh) = (f(sp, dh); sp)
+
+"""
+    add_item_entries!(sp, engine)
+
+Add the entries the engine's items scatter into and the `DofHandler`'s cell
+pattern does not carry: the block over `[celldofs; tail]` of every cell and
+facet item whose subdomain declares a tail ([`global_dofs`](@ref),
+[`facet_item_global_dofs`](@ref)), and the block over the dofs of every
+algebraic item ([`algebraic_items`](@ref)).
+"""
+function add_item_entries!(sp, engine)
+    # A tail dof couples to every item of its subdomain. Its row is collected
+    # and added in ascending order: a sorted insert per entry is quadratic in
+    # the row length.
+    tail_rows = Dict{Int, BitVector}()
+    for sc in engine.subdomain_caches
+        _add_item_entries!(sp, tail_rows, engine.dh, sc)
+    end
+    for (tail_dof, coupled) in tail_rows, dof in findall(coupled)
+        Ferrite.add_entry!(sp, tail_dof, dof)
+        Ferrite.add_entry!(sp, dof, tail_dof)
+    end
+    return sp
+end
+
+_add_item_entries!(sp, tail_rows, dh, sc) = nothing
+_add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:AssemblyDomain}) =
+    _collect_tail_rows!(tail_rows, dh, sc.domain.sdh.cellset, _declared_global_dofs(sc))
+_add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:FacetItemDomain}) =
+    _collect_tail_rows!(tail_rows, dh, (item.cellid for item in sc.domain.items), _declared_global_dofs(sc))
+function _add_item_entries!(sp, tail_rows, dh, sc::SubdomainCache{<:AlgebraicDomain})
+    for dofs in sc.domain.items, row in dofs, col in dofs
+        Ferrite.add_entry!(sp, row, col)
+    end
+    return nothing
+end
+
+# The tail every workspace of the subdomain carries behind `celldofs`. A
+# struct-of-arrays device cache is one workspace, a CPU one a collection of them.
+_declared_global_dofs(sc::SubdomainCache) =
+    _declared_global_dofs(_first_workspace(sc.device_cache).dofs, sc.domain.sdh)
+_first_workspace(workspaces) = first(workspaces)
+_first_workspace(ws::AbstractWorkspace) = ws
+
+function _collect_tail_rows!(tail_rows, dh, cells, tail)
+    isempty(tail) && return nothing
+    coupled = falses(ndofs(dh))
+    dofs = Int[]
+    for cellid in cells
+        resize!(dofs, ndofs_per_cell(dh, cellid))
+        celldofs!(dofs, dh, cellid)
+        coupled[dofs] .= true
+    end
+    for tail_dof in tail
+        coupled[tail_dof] = true
+    end
+    for tail_dof in tail
+        row = get!(() -> falses(ndofs(dh)), tail_rows, tail_dof)
+        row .|= coupled
+    end
+    return nothing
+end
 
 """
     allocate_operator_matrix(device, matrix_type, sp)
@@ -54,27 +119,28 @@ allocate_operator_matrix(device::AbstractGPUDevice, ::Type{MT}, sp) where {MT} =
 init_operator_sparsity_pattern(::StandardOperatorSpecification, dh) = Ferrite.init_sparsity_pattern(dh)
 init_operator_sparsity_pattern(spec::BlockedOperatorSpecification, dh) = BlockSparsityPattern(spec.block_sizes)
 
-# `with_assembly_form` is applied to the RAW cache, before any decoration and
-# before the engine builds the workspaces and device layouts from it.
+# Per subdomain, the integrator that built the cell cache and that cache,
+# decorated. `with_assembly_form` is applied to the RAW cache, before any
+# decoration and before the engine builds the workspaces and device layouts from
+# it. Both counts the decorator is sized from are declarations, resolved here,
+# which is what keeps `decorate_element_cache` itself integrator-free.
 function setup_elements(integrator, dh, form, ad_backend, n_global_dofs)
-    needs_ad_decoration(integrator) ||
-        return [with_assembly_form(setup_element_cache(integrator, sdh), form, sdh) for sdh in dh.subdofhandlers]
-    return [setup_decorated_element_cache(integrator, sdh, form, ad_backend, n)
-            for (sdh, n) in zip(dh.subdofhandlers, n_global_dofs)]
+    decorate = needs_ad_decoration(integrator)
+    terms = map(dh.subdofhandlers, n_global_dofs) do sdh, n
+        cell_integrator, raw = cell_term(integrator, sdh, global_dof_range(integrator, sdh))
+        cache = with_assembly_form(raw, form, sdh)
+        decorate || return (cell_integrator, cache)
+        n_internal_dofs = resolve_internal_dofs_per_element(cell_integrator, cache, sdh)
+        return (cell_integrator, decorate_element_cache(cache, sdh, ad_backend, n; n_internal_dofs))
+    end
+    return map(first, terms), map(last, terms)
 end
 
-# One subdomain's element cache, built and decorated. Both counts the decorator
-# is sized from are the INTEGRATOR's declarations, resolved here, which is what
-# keeps `decorate_element_cache` itself integrator-free.
-function setup_decorated_element_cache(integrator, sdh, form, ad_backend, n_global_dofs::Int)
-    cache = with_assembly_form(setup_element_cache(integrator, sdh), form, sdh)
-    return decorate_element_cache(cache, sdh, ad_backend, n_global_dofs;
-                                  n_internal_dofs = resolve_internal_dofs_per_element(integrator, cache, sdh))
-end
-
-function _cell_internal_offsets(integrator, element_caches, dh)
+# A subdomain whose cache declares no internal dofs owns none.
+function _cell_internal_offsets(cell_integrators, element_caches, dh)
     num_dofs_per_element = zeros(Int, getncells(get_grid(dh))+1)
-    for (sdh, cache) in zip(dh.subdofhandlers, element_caches)
+    for (integrator, sdh, cache) in zip(cell_integrators, dh.subdofhandlers, element_caches)
+        _declares_internal_dofs(get_number_of_internal_dofs_per_element, integrator, cache, sdh) || continue
         for (cellid, nidofs) in zip(sdh.cellset, get_number_of_internal_dofs_per_element(integrator, cache, sdh))
             num_dofs_per_element[1+cellid] = nidofs
         end
@@ -134,34 +200,34 @@ function resolve_internal_dofs_per_element(integrator, cache, sdh)
 end
 
 """
-    setup_internal_variable_handler(integrator, element_caches, algebraic_domain, dh)
+    setup_internal_variable_handler(integrator, dh)
 
-Build the [`InternalVariableHandler`](@ref) from what the resolved caches
-declare; `algebraic_domain` is `resolve_algebraic_domain`'s result, `nothing`
-where the integrator declares no algebraic items.
+The [`InternalVariableHandler`](@ref) an operator for `integrator` over `dh`
+lays out, for a caller that needs the size of the solution vector before it
+sets the operator up.
 
-Whether a block is REAL (an offsets array) or the placeholder (`nothing`) is
-decided per block by the cache — [`has_internal_state`](@ref) AND an
+Whether a block is real (an offsets array) or the placeholder (`nothing`) is
+decided per block by the caches — [`has_internal_state`](@ref) and an
 implemented dof-count hook
 ([`get_number_of_internal_dofs_per_element`](@ref) /
-[`get_number_of_internal_dofs_per_algebraic_item`](@ref)) — not by the
-integrator's type: the cell and item blocks are independent, and either or
-both can be real at once (the layout-collision case).
+[`get_number_of_internal_dofs_per_algebraic_item`](@ref)). The cell and item
+blocks are independent, and either or both can be real.
 """
-function setup_internal_variable_handler(integrator, element_caches, algebraic_domain, dh)
-    needs_cells = any(zip(dh.subdofhandlers, element_caches)) do (sdh, cache)
-        _declares_internal_dofs(get_number_of_internal_dofs_per_element, integrator, cache, sdh)
-    end
-    needs_items = algebraic_domain !== nothing && _declares_internal_dofs(
-        get_number_of_internal_dofs_per_algebraic_item, integrator, algebraic_domain[1], algebraic_domain[2])
-    (needs_cells || needs_items) && return _build_internal_variable_handler(
-        integrator, element_caches, algebraic_domain, dh, needs_cells, needs_items)
-    return InternalVariableHandler(nothing, nothing, 0, 0)
+function setup_internal_variable_handler(integrator, dh)
+    terms = [cell_term(integrator, sdh, global_dof_range(integrator, sdh)) for sdh in dh.subdofhandlers]
+    return _internal_variable_handler(map(first, terms), map(last, terms),
+                                      resolve_algebraic_domains(integrator, dh, ()), dh)
 end
 
-function _build_internal_variable_handler(integrator, element_caches, algebraic_domain, dh, needs_cells, needs_items)
-    cell_offsets = needs_cells ? _cell_internal_offsets(integrator, element_caches, dh) : nothing
-    item_offsets = needs_items ? _algebraic_item_offsets(integrator, algebraic_domain[1], algebraic_domain[2]) : nothing
+# `cell_integrators[i]` is the integrator whose `setup_element_cache` built
+# `element_caches[i]`, the one its count hook is asked with.
+function _internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
+    needs_cells = any(zip(cell_integrators, dh.subdofhandlers, element_caches)) do (integrator, sdh, cache)
+        _declares_internal_dofs(get_number_of_internal_dofs_per_element, integrator, cache, sdh)
+    end
+    cell_offsets = needs_cells ? _cell_internal_offsets(cell_integrators, element_caches, dh) : nothing
+    item_offsets = _algebraic_item_offsets(algebraic_domains)
+    cell_offsets === nothing && item_offsets === nothing && return InternalVariableHandler(nothing, nothing, 0, 0)
     cell_len = cell_offsets === nothing ? 0 : cell_offsets[end]
     item_len = item_offsets === nothing ? 0 : item_offsets[end]
     return InternalVariableHandler(cell_offsets, item_offsets, ndofs(dh), cell_len + item_len)
@@ -347,7 +413,7 @@ function assert_device_supported(device::AbstractGPUDevice, strategy::AssemblySt
         "$dev assembles bilinear and linear forms only (got $(nameof(typeof(integrator)))). A " *
         "nonlinear integrator carries the `ADElementCache` decoration and the per-worker " *
         "sensitivity buffers, neither of which has a device layout."))
-    isempty(algebraic_items(integrator, dh)) || throw(ArgumentError(
+    isempty(algebraic_terms(integrator, dh)) || throw(ArgumentError(
         "$dev does not support the algebraic item family (`algebraic_items`): its items are a " *
         "dof set with no cell, and the device geometry cache addresses cells."))
     for sdh in dh.subdofhandlers
@@ -450,7 +516,7 @@ so they are checked separately and later, once the caches exist —
 [`assert_iteration_signatures`](@ref).
 """
 function assert_declaration_signatures(integrator, dh::AbstractDofHandler)
-    subjects = _declaration_subjects!(Any[], integrator)
+    subjects = declaration_subjects(integrator)
     for subject in subjects
         _assert_hook_signature(algebraic_items, subject, typeof(dh))
         _assert_hook_signature(item_families, subject, typeof(dh))
@@ -591,8 +657,8 @@ The subdomain caches are then the concatenation of what each REGISTERED item
 family builds, in the order [`item_families`](@ref) returns them — cells, then
 facet items ([`facet_items`](@ref)), then algebraic items
 ([`algebraic_items`](@ref)) for the default declaration — every one of them
-through the same [`setup_family_caches`](@ref) dispatch. The algebraic domain is
-resolved BEFORE the [`InternalVariableHandler`](@ref) is built, since a
+through the same [`setup_family_caches`](@ref) dispatch. The algebraic domains
+are resolved BEFORE the [`InternalVariableHandler`](@ref) is built, since a
 condensed algebraic cache's item block sizes itself from the resolved items and
 cache, and decorated afterwards alongside the cell caches.
 """
@@ -604,19 +670,20 @@ function setup_engine(strategy::AbstractAssemblyStrategy, integrator, dh::Abstra
     declared_kinds    = map(_kind_type, requests)
     global_dof_sets   = resolve_global_dof_sets(strategy, integrator, dh)
     facet_item_sets   = resolve_facet_item_global_dof_sets(strategy, integrator, dh)
-    element_caches    = setup_elements(integrator, dh, strategy.form, ad_backend, map(length, global_dof_sets))
+    cell_integrators, element_caches =
+        setup_elements(integrator, dh, strategy.form, ad_backend, map(length, global_dof_sets))
     kind              = iteration_kind(strategy.form)
     assert_iteration_signatures(kind, element_caches, dh)
     foreach(element_caches, dh.subdofhandlers) do cache, sdh
         validate_element_cache(cache, declared_kinds; iterator_type = typeof(assembly_iterator(kind, cache, sdh)))
     end
-    algebraic_domain  = resolve_algebraic_domain(integrator, dh, declared_kinds)
-    ivh               = setup_internal_variable_handler(integrator, element_caches, algebraic_domain, dh)
+    algebraic_domains = resolve_algebraic_domains(integrator, dh, declared_kinds)
+    ivh               = _internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
     needs_sensitivity = needs_ad_decoration(integrator)
     assert_device_internal_state_supported(strategy.device, ivh)
     shared            = (; slots = declared_slots, needs_sensitivity, ivh, ad_backend, declared_kinds,
                            element_caches, global_dof_sets,
-                           facet_item_global_dof_sets = facet_item_sets, algebraic_domain)
+                           facet_item_global_dof_sets = facet_item_sets, algebraic_domains)
     subdomain_caches  = _family_subdomain_caches(
         item_families(integrator, dh), strategy, integrator, dh, shared)
     return AssemblyEngine(strategy, subdomain_caches, dh, ivh, declared_slots)
@@ -663,7 +730,7 @@ matrix (or losing the off-diagonal of a dense one).
 function bilinear_operator_matrix(engine::AssemblyEngine, dh::AbstractDofHandler)
     structures = [element_matrix_structure(sc.domain.element)
                   for sc in engine.subdomain_caches if sc.contributes]
-    isempty(structures) && return create_system_matrix(engine.strategy, dh)
+    isempty(structures) && return create_system_matrix(engine)
     allequal(map(typeof, structures)) || throw(ArgumentError(
         "The subdomains of this operator declare " *
         "$(join(unique(map(s -> string(nameof(typeof(s)), "()"), structures)), " and ")) " *
@@ -672,7 +739,7 @@ function bilinear_operator_matrix(engine::AssemblyEngine, dh::AbstractDofHandler
     return _bilinear_operator_matrix(first(structures), engine, dh)
 end
 
-_bilinear_operator_matrix(::DenseElementMatrix, engine, dh) = create_system_matrix(engine.strategy, dh)
+_bilinear_operator_matrix(::DenseElementMatrix, engine, dh) = create_system_matrix(engine)
 
 function _bilinear_operator_matrix(::DiagonalElementMatrix, engine, dh)
     spec = operator_specification(engine.strategy.form)
@@ -699,7 +766,7 @@ _reject_blocked_specification(strategy) = nothing
 function setup_operator(strategy::AbstractAssemblyStrategy, integrator::AbstractNonlinearIntegrator, dh::AbstractDofHandler;
         slots = (:u,), requests::Tuple = (), ad_backend = ForwardDiffAD())
     engine = setup_engine(strategy, integrator, dh; slots, requests, ad_backend)
-    J      = create_system_matrix(engine.strategy, dh)
+    J      = create_system_matrix(engine)
     return LinearizedFerriteOperator(J, engine, integrator)
 end
 

@@ -120,13 +120,7 @@ global_dofs(i::_RateFormRHS, sdh::SubDofHandler) = global_dofs(i.rhs, sdh)
 facet_items(i::_RateFormRHS, sdh::SubDofHandler) = facet_items(i.rhs, sdh)
 facet_item_global_dofs(i::_RateFormRHS, sdh::SubDofHandler) = facet_item_global_dofs(i.rhs, sdh)
 setup_facet_item_cache(i::_RateFormRHS, sdh::SubDofHandler) = setup_facet_item_cache(i.rhs, sdh)
-algebraic_items(i::_RateFormRHS, dh::AbstractDofHandler) = algebraic_items(i.rhs, dh)
-setup_algebraic_cache(i::_RateFormRHS, dh::AbstractDofHandler) = setup_algebraic_cache(i.rhs, dh)
-function _declaration_subjects!(subjects, integrator::_RateFormRHS)
-    push!(subjects, integrator)
-    _declaration_subjects!(subjects, integrator.rhs)
-    return subjects
-end
+subintegrators(i::_RateFormRHS) = (i.rhs,)
 
 # Carries the mass to the one storage that fuses `M⁻¹` into its own store; the
 # store's cache takes the mass and wraps the rhs cache directly.

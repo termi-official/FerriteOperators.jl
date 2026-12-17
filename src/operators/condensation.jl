@@ -451,7 +451,7 @@ function _add_internal_jacobian_entries!(sp, sc::SubdomainCache{<:AssemblyDomain
     # The rows an item's local system spans are its scatter address, which the
     # workspace already resolves: `celldofs`, or the augmented
     # `[celldofs; declared global dofs]` vector.
-    tail = _declared_global_dofs(first(sc.device_cache))
+    tail = _declared_global_dofs(sc)
     dofs = Int[]
     for cellid in sdh.cellset
         range = internal_variable_range(ivh, cellid)

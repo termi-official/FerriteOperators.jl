@@ -353,8 +353,8 @@ else
         @test opw.J ≈ Kref
         @test rw ≈ rref
 
-        # The narrowed sparsity the un-augmented cell sweep permits: the same
-        # numbers over the tying facets' entries alone.
+        # The cell coupling above adds nothing an entry needs: the same numbers
+        # with the tying facets' coupling alone.
         narrow = StandardOperatorSpecification(; algebraic_couplings = (testbed.facet_coupling,))
         opn = setup_operator(AssemblyStrategy(FullAssembly(narrow), SequentialScheduling(), SequentialCPUDevice()),
                              integrator, dh)
@@ -368,6 +368,32 @@ else
         @test length(nzrange(opn.J, pdof)) == length(adjacent) + 1
         @test length(nzrange(opn.J, pdof)) < length(nzrange(op.J, pdof))
         @test nnz(opn.J) < nnz(op.J)
+
+        # Without any descriptor the pattern follows the declaration: each facet
+        # item's `[celldofs; tail]` block, which is Ferrite's pattern for the
+        # facet coupling.
+        opi = setup_operator(sequential_strategy(), integrator, dh)
+        ri = zeros(n)
+        update_linearization!(opi, ri, u, nothing)
+        @test opi.J ≈ Kref
+        @test ri ≈ rref
+        facet_pattern = allocate_matrix(dh; algebraic_couplings = (testbed.facet_coupling,))
+        @test rowvals(opi.J) == rowvals(facet_pattern)
+        @test SparseArrays.getcolptr(opi.J) == SparseArrays.getcolptr(facet_pattern)
+
+        # The entries are in the pattern before the constraint entries are
+        # derived from it, as Ferrite's own descriptors are: the master of a
+        # constrained dof on the tying surface couples to the pressure too,
+        # from a cell that owns no tying facet.
+        ch = ConstraintHandler(dh)
+        add!(ch, AffineConstraint(last(celldofs(dh, 3)), [first(celldofs(dh, 1)) => 1.0], 0.0))
+        close!(ch)
+        opc = setup_operator(AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; constraint_handler = ch)),
+                                              SequentialScheduling(), SequentialCPUDevice()), integrator, dh)
+        reference = allocate_matrix(dh, ch; algebraic_couplings = (testbed.facet_coupling,))
+        @test first(celldofs(dh, 1)) in rowvals(reference)[nzrange(reference, pdof)]
+        @test rowvals(opc.J) == rowvals(reference)
+        @test SparseArrays.getcolptr(opc.J) == SparseArrays.getcolptr(reference)
 
         # A declared global dof rules out coloring, so the parallel route is the
         # atomic scatter — and every worker's duplicated workspace has to
@@ -545,11 +571,13 @@ end
 # set. The composite declares their union and the fan-out gates per inner on the
 # set that inner declared.
 
-# Declares a facet-item global-dof tail and nothing else: the composite's
+# Declares facet items with a global-dof tail and nothing else: the composite's
 # derivation rule is integrator-level, so no cache is needed to exercise it.
 struct GlobalDofProbe <: AbstractLinearIntegrator
     dofs::Vector{Int}
+    facetset::Set{FacetIndex}
 end
+FerriteOperators.facet_items(m::GlobalDofProbe, ::SubDofHandler) = m.facetset
 FerriteOperators.facet_item_global_dofs(m::GlobalDofProbe, ::SubDofHandler) = m.dofs
 
 itemized(probes...) = LinearCompositeIntegrator(probes)
@@ -622,18 +650,18 @@ itemized(probes...) = LinearCompositeIntegrator(probes)
         @test facet_items(LinearCompositeIntegrator(quiet, quiet), sdh) == ()
     end
 
-    @testset "facet_item_global_dofs is the inners' one declaration" begin
+    @testset "facet_item_global_dofs is the union of the inners' declarations" begin
         quiet = LinearNeumannProbe(1.0, :u, right)
-        @test facet_item_global_dofs(LinearCompositeIntegrator(GlobalDofProbe([7, 9]), quiet), sdh) == [7, 9]
-        @test facet_item_global_dofs(LinearCompositeIntegrator(GlobalDofProbe([7, 9]), GlobalDofProbe([7, 9])), sdh) == [7, 9]
+        # In declaration order, a dof named twice appearing once.
+        @test facet_item_global_dofs(LinearCompositeIntegrator(GlobalDofProbe([7, 9], right), quiet), sdh) == [7, 9]
+        @test facet_item_global_dofs(
+            LinearCompositeIntegrator(GlobalDofProbe([7, 9], right), GlobalDofProbe([11, 9], top)), sdh) == [7, 9, 11]
+        # An inner without facet items on the subdomain has no item its tail could sit in.
+        @test facet_item_global_dofs(
+            LinearCompositeIntegrator(GlobalDofProbe([7, 9], Set(FacetIndex[])), quiet), sdh) == ()
         # Each family answers from its own hook: a facet-item tail leaves the
         # cell sweep in the field space.
-        @test global_dofs(LinearCompositeIntegrator(GlobalDofProbe([7, 9]), quiet), sdh) == ()
-        # Two different declarations have no unambiguous tail, on this hook as
-        # on `global_dofs`.
-        err = @test_throws ArgumentError facet_item_global_dofs(
-            LinearCompositeIntegrator(GlobalDofProbe([7, 9]), GlobalDofProbe([9, 7])), sdh)
-        @test occursin("facet_item_global_dofs", err.value.msg)
+        @test global_dofs(LinearCompositeIntegrator(GlobalDofProbe([7, 9], right), quiet), sdh) == ()
         @test facet_item_global_dofs(LinearCompositeIntegrator(quiet, quiet), sdh) == ()
     end
 
@@ -688,7 +716,7 @@ end
     # ∂F/∂u of the spring and ∂F/∂v of the dashpot, each assembled on its own.
     sop = setup_operator(strategy, spring, dh; slots = (:u, :v))
     dop = setup_operator(strategy, dashpot, dh; slots = (:u, :v))
-    Kf = FerriteOperators.create_system_matrix(sop.engine.strategy, dh)
+    Kf = FerriteOperators.create_system_matrix(sop.engine)
     Df = share_pattern(Kf)
     assemble_slot_jacobian!(Kf, sop, JacobianKind{:u}(), states, nothing, ctx)
     assemble_slot_jacobian!(Df, dop, JacobianKind{:v}(), states, nothing, ctx)
@@ -759,4 +787,113 @@ end
     @test FerriteOperators._may_contribute(fd, FunctionalKind(:probe))
     @test !FerriteOperators._may_contribute(fd, FerriteOperators.CondensationKind((u = 1.0,)))
     @test FerriteOperators._may_contribute(fd, JacobianKind())
+end
+
+####################################
+## Terms of several item families in one composite
+####################################
+
+if isdefined(Ferrite, :AlgebraicVariable)
+    @testset "A condensed cell term beside facet-only and algebraic-only terms" begin
+        grid = generate_grid(Quadrilateral, (3, 3))
+        dh   = DofHandler(grid)
+        add!(dh, :u, Lagrange{RefQuadrilateral, 1}())
+        add!(dh, :p, AlgebraicVariable())
+        close!(dh)
+        qrc       = QuadratureRuleCollection(2)
+        condensed = SimpleCondensedPowerLawRelaxation(NortonRelaxationParameters(), qrc, :u, :q)
+        terms     = (condensed, TyingFacetIntegrator(:u, :p, Set(getfacetset(grid, "right"))),
+                     LumpedRowsIntegrator([[:p]], 0.3))
+        strategy  = sequential_strategy()
+
+        alone  = setup_operator(strategy, condensed, dh; slots = (:u, :q, :qprev))
+        u      = 0.2 .* sin.(0.7 .* (1:unknown_size(alone)))
+        states = condensed_states(u, zero(u))
+        ctx    = TimeIntegrationContext(0.0, 0.4, 0.4)
+
+        whole = linearized(strategy, NonlinearCompositeIntegrator(terms...), dh, states, nothing, ctx)
+        parts = [linearized(strategy, term, dh, states, nothing, ctx) for term in terms]
+        @test unknown_size(whole.op) == unknown_size(alone) > residual_size(alone)
+        @test whole.J ≈ sum(part.J for part in parts)
+        @test whole.r ≈ sum(part.r for part in parts)
+
+        # Two cell caches share one local system, which a condensed one cannot.
+        @test_throws "condensed internal state" setup_operator(
+            strategy, NonlinearCompositeIntegrator(condensed, PlainPoissonIntegrator(qrc, :u)), dh;
+            slots = (:u, :q, :qprev))
+    end
+
+    @testset "Facet terms with their own tails" begin
+        grid = generate_grid(Quadrilateral, (3, 3))
+        dh   = DofHandler(grid)
+        add!(dh, :u, Lagrange{RefQuadrilateral, 1}())
+        foreach(name -> add!(dh, name, AlgebraicVariable()), (:pA, :pB, :μA))
+        close!(dh)
+        right, top = Set(getfacetset(grid, "right")), Set(getfacetset(grid, "top"))
+        a  = TyingFacetIntegrator(:u, :pA, union(right, top))
+        b  = TyingFacetIntegrator(:u, :pB, top)
+        fa = TyingFacetIntegrator(:u, [:μA, :pA], right)   # names `:pA` again
+        strategy = sequential_strategy()
+        u      = 0.2 .* sin.(0.7 .* (1:ndofs(dh)))
+        states = (u = u, q = InternalSource(u), qprev = InternalSource(u))
+        assembled(term) = linearized(strategy, term, dh, states)
+
+        # The tail is the union in declaration order, so `:pA` has one position.
+        composite = NonlinearCompositeIntegrator(a, b, fa)
+        @test facet_item_global_dofs(composite, dh.subdofhandlers[1]) ==
+            [only(algebraic_dofs(dh, name)) for name in (:pA, :pB, :μA)]
+        whole = assembled(composite)
+        parts = map(assembled, (a, b, fa))
+        @test whole.J ≈ sum(part.J for part in parts)
+        @test whole.r ≈ sum(part.r for part in parts)
+    end
+
+    @testset "Operator-wide terms beside a router" begin
+        grid = generate_grid(Quadrilateral, (4, 4))
+        addcellset!(grid, "left", x -> x[1] ≤ 0.0)
+        addcellset!(grid, "right", x -> x[1] ≥ 0.0)
+        dh = DofHandler(grid)
+        for name in ("left", "right")
+            add!(SubDofHandler(dh, getcellset(grid, name)), :u, Lagrange{RefQuadrilateral, 1}())
+        end
+        foreach(name -> add!(dh, name, AlgebraicVariable()), (:pA, :pB, :μA, :c1, :c2))
+        close!(dh)
+
+        # Different physics per subdomain, one of them condensed.
+        qrc    = QuadratureRuleCollection(2)
+        router = NonlinearMultiDomainIntegrator(Dict(
+            "left"  => SimpleCondensedPowerLawRelaxation(NortonRelaxationParameters(), qrc, :u, :q),
+            "right" => PlainPoissonIntegrator(qrc, :u)))
+        # Facet terms declared once for the whole handler: overlapping sets, two
+        # of them spanning both subdomains, each with its own tail, `:pA` named twice.
+        facets(names...) = union((Set(getfacetset(grid, name)) for name in names)...)
+        chamber_a = TyingFacetIntegrator(:u, :pA, facets("top", "right"))
+        chamber_b = TyingFacetIntegrator(:u, :pB, facets("right"))
+        flow_a    = TyingFacetIntegrator(:u, [:μA, :pA], facets("top", "right"))
+        # Algebraic terms with different item sizes, sharing `:c1` and `:c2`.
+        circuit  = LumpedRowsIntegrator([[:pA, :pB, :c1, :c2]], 0.3)
+        chambers = LumpedRowsIntegrator([[:μA, :c1], [:μA, :c2]], -0.2)
+        terms = (router, chamber_a, chamber_b, flow_a, circuit, chambers)
+        # A term without facets on a subdomain leaves that subdomain's tail alone.
+        dof(name) = only(algebraic_dofs(dh, name))
+        @test [facet_item_global_dofs(NonlinearCompositeIntegrator(terms...), sdh) for sdh in dh.subdofhandlers] ==
+            [[dof(:pA), dof(:μA)], [dof(:pA), dof(:pB), dof(:μA)]]
+
+        n_internal = unknown_size(setup_operator(sequential_strategy(), router, dh; slots = (:u, :q, :qprev))) - ndofs(dh)
+        @test n_internal > 0
+        u      = 0.2 .* sin.(0.7 .* (1:(ndofs(dh) + n_internal)))
+        states = condensed_states(u, zero(u))
+        ctx    = TimeIntegrationContext(0.0, 0.4, 0.4)
+
+        for strategy in (sequential_strategy(), AssemblyStrategy(PolyesterDevice(min_items_per_worker = 1)))
+            whole = linearized(strategy, NonlinearCompositeIntegrator(terms...), dh, states, nothing, ctx)
+            parts = [linearized(strategy, term, dh, states, nothing, ctx) for term in terms]
+            @test unknown_size(whole.op) == ndofs(dh) + n_internal
+            # The handler is available before any operator is, for sizing the solution.
+            @test ndofs(setup_internal_variable_handler(NonlinearCompositeIntegrator(terms...), dh)) == n_internal
+            @test only(methods(setup_internal_variable_handler)).nargs == 3
+            @test whole.J ≈ sum(part.J for part in parts)
+            @test whole.r ≈ sum(part.r for part in parts)
+        end
+    end
 end

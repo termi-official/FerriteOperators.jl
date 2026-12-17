@@ -54,7 +54,7 @@ end
 function _assert_cell_only_term(term, sdh, dh, who)
     for (hook, declaration) in ((global_dofs(term, sdh), "global_dofs"),
                                 (facet_items(term, sdh), "facet_items"),
-                                (algebraic_items(term, dh), "algebraic_items"))
+                                (algebraic_terms(term, dh), "algebraic_items"))
         isempty(hook) || throw(ArgumentError(
             "`$(who)` inverts a CELL term's element matrices alone, and this one declares " *
             "`$(declaration)` — the declared items and dofs would be dropped without a word."))

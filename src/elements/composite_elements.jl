@@ -27,7 +27,8 @@ composite falls back to AD over the fused residual (one Dual sweep, one
 geometry pass). That routing is all-or-nothing.
 
 Inners carrying condensed internal state are rejected at setup — see
-[`validate_element_cache`](@ref).
+[`validate_element_cache`](@ref): `q` is laid out per cell cache, and here
+several share the cell.
 """
 struct CompositeVolumetricElementCache{CacheTupleType <: Tuple} <: AbstractVolumetricElementCache
     inner_caches::CacheTupleType
@@ -89,12 +90,10 @@ end
 function _validate_element_kernels(composite::CompositeVolumetricElementCache, declared_requests::Tuple; iterator_type::Type = CellCache)
     stateful = filter(inner -> has_internal_state(typeof(inner)), composite.inner_caches)
     isempty(stateful) || throw(ArgumentError(
-        "Composing condensed elements is not supported yet, but $(_cache_names(stateful)) " *
-        "carries condensed internal state. `get_number_of_internal_dofs_per_element` dispatches " *
-        "on the composite, which implements it for none of its inners, and the internal " *
-        "variable handler keys on the outer integrator — so the internal dofs would never be " *
-        "allocated and `condense_internal!`'s write-back would have nowhere to land. Assemble " *
-        "the condensed element as its own operator term."))
+        "$(_cache_names(stateful)) carries condensed internal state and shares its cells with " *
+        "the other element caches of a composite. The internal dofs of a cell are laid out for " *
+        "ONE cell cache, so a condensed cell term composes with terms of the other item " *
+        "families only (`facet_items`, `algebraic_items`). Assemble it as its own operator."))
     foreach(cache -> validate_element_cache(cache, declared_requests; iterator_type), composite.inner_caches)
     return nothing
 end
@@ -312,24 +311,41 @@ _drop_empty_head(cache, rest::Tuple) = (cache, drop_empty_caches(rest)...)
     BilinearCompositeIntegrator(subintegrators::Tuple)
     LinearCompositeIntegrator(subintegrators::Tuple)
 
-Integrator stacking several sub-integrators over the SAME domain into one
-element: cache setup maps every sub-integrator over the subdomain and combines
-the results through [`compose_element_caches`](@ref).
+Integrator stacking several sub-integrators into one operator. Each item family
+composes in its own way:
+
+- cell terms over the SAME domain become one element — cache setup maps every
+  sub-integrator over the subdomain and combines the results through
+  [`compose_element_caches`](@ref);
+- facet terms become one facet item per owning cell, over the union of their
+  [`facet_items`](@ref);
+- algebraic terms stay apart, each swept on its own
+  ([`algebraic_terms`](@ref)).
+
+A sub-integrator contributes to the families it declares and to no other; a
+facet-only or an algebraic-only term returns the
+[`EmptyVolumetricElementCache`](@ref) from `setup_element_cache`.
 
 Scope bound: one domain, one evaluation context, one scatter target — as for
 [`CompositeVolumetricElementCache`](@ref). Hence the single field: terms needing
 their own context, weight or domain are separate operator terms, not inners.
 
 Nested composites are flattened at construction, which also rejects an empty
-tuple, a sub-integrator carrying condensed internal state, and cross-sink
-mixes. A **bilinear** sub-integrator inside a nonlinear composite is legitimate
-— the operator its form induces scatters into the same matrix and residual, its
-residual being the element matrix acting on the element vector — whereas an
-[`AbstractLinearIntegrator`](@ref) describes a load form, whose sink is a
-vector alone, and never composes into a nonlinear or bilinear operator.
+tuple and cross-sink mixes. A **bilinear** sub-integrator inside a nonlinear
+composite is legitimate — the operator its form induces scatters into the same
+matrix and residual, its residual being the element matrix acting on the element
+vector — whereas an [`AbstractLinearIntegrator`](@ref) describes a load form,
+whose sink is a vector alone, and never composes into a nonlinear or bilinear
+operator.
 
-Routing and composition compose in one order: a `*MultiDomainIntegrator` whose
-values are composite integrators. A composite of routers is not supported.
+A sub-integrator carrying condensed internal state composes with facet and
+algebraic terms; next to a second cell term on the same subdomain it is a setup
+error.
+
+Routing and composition compose in both orders: a `*MultiDomainIntegrator` whose
+values are composites, and a composite of a `*MultiDomainIntegrator` with terms
+declared once for the whole handler — a facet term answering
+[`facet_items`](@ref) per subdomain, an algebraic term.
 """
 struct NonlinearCompositeIntegrator{T <: Tuple} <: AbstractNonlinearIntegrator
     subintegrators::T
@@ -369,39 +385,50 @@ LinearCompositeIntegrator(subintegrators...) = LinearCompositeIntegrator(subinte
 
 const AnyCompositeIntegrator = Union{NonlinearCompositeIntegrator, BilinearCompositeIntegrator, LinearCompositeIntegrator}
 
-setup_element_cache(element_model::AnyCompositeIntegrator, sdh::SubDofHandler) =
-    compose_element_caches(map(sub -> setup_element_cache(sub, sdh), element_model.subintegrators))
+setup_element_cache(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) =
+    last(cell_term(integrator, sdh, global_dof_range(integrator, sdh)))
 
-# The inners share one local system, so they share its tail: a composite
-# declares what its inners declare, and silent inners (the default `()`) read
-# the tail a declaring inner puts there. Each family answers from its OWN hook,
-# since each sizes its own local system.
-global_dofs(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) = _composite_declared_dofs(
-    integrator, map(sub -> global_dofs(sub, sdh), integrator.subintegrators), "global_dofs")
-
-facet_item_global_dofs(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) = _composite_declared_dofs(
-    integrator, map(sub -> facet_item_global_dofs(sub, sdh), integrator.subintegrators), "facet_item_global_dofs")
-
-function _composite_declared_dofs(integrator, declarations::Tuple, hook)
-    declared = filter(!isempty, declarations)
-    isempty(declared) && return ()
-    reference = first(declared)
-    all(d -> length(d) == length(reference) && all(d .== reference), declared) || throw(ArgumentError(
-        "The sub-integrators of $(nameof(typeof(integrator))) declare different `$hook` " *
-        "for this subdomain ($(map(collect, declared))). Composed terms fill ONE local system, " *
-        "whose tail is `[celldofs(cell); global dofs]` — with two different declarations there " *
-        "is no unambiguous tail. Declare the same dofs in the same order, or assemble the " *
-        "terms as separate operators."))
-    return reference
+# One surviving cell cache is its sub-integrator's own; several are the composite's.
+function cell_term(integrator::AnyCompositeIntegrator, sdh::SubDofHandler, positions)
+    tail  = global_dofs(integrator, sdh)
+    terms = map(integrator.subintegrators) do sub
+        cell_term(sub, sdh, _inner_positions(global_dofs(sub, sdh), tail, positions))
+    end
+    contributing = filter(term -> !(last(term) isa EmptyVolumetricElementCache), terms)
+    length(contributing) == 1 && return only(contributing)
+    return (integrator, compose_element_caches(map(last, terms)))
 end
 
-# A composite answers every declaration hook out of its sub-integrators', so
-# each of them is a declaration subject in its own right.
-function _declaration_subjects!(subjects, integrator::AnyCompositeIntegrator)
-    push!(subjects, integrator)
-    foreach(sub -> _declaration_subjects!(subjects, sub), integrator.subintegrators)
-    return subjects
+# The inners share one local system, whose tail is the union of what they
+# declare, in declaration order. Each family answers from its OWN hook, since
+# each sizes its own local system.
+global_dofs(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) =
+    _union_of_declared_dofs(map(sub -> global_dofs(sub, sdh), integrator.subintegrators))
+
+# An inner without facet items on `sdh` has no item its tail could sit in.
+facet_item_global_dofs(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) = _union_of_declared_dofs(
+    map(sub -> facet_item_global_dofs(sub, sdh), _facet_item_subintegrators(integrator, sdh)))
+
+_facet_item_subintegrators(integrator::AnyCompositeIntegrator, sdh) =
+    filter(sub -> !isempty(facet_items(sub, sdh)), integrator.subintegrators)
+
+# A dof two inners name appears once; one repeated WITHIN a declaration would
+# receive the same contribution twice.
+function _union_of_declared_dofs(declarations::Tuple)
+    all(isempty, declarations) && return ()
+    for declared in declarations
+        allunique(declared) || throw(ArgumentError(
+            "A sub-integrator declares the global dofs $(collect(declared)), which are not unique. " *
+            "The declaration is the ordered tail of its local system, so a repeated dof would " *
+            "receive the same contribution twice."))
+    end
+    return unique!(Int[dof for declared in declarations for dof in declared])
 end
+
+# Where an inner's `declared` dofs sit in a local system whose `tail` occupies `positions`.
+_inner_positions(declared, tail, positions) = Int[positions[findfirst(==(dof), tail)] for dof in declared]
+
+subintegrators(integrator::AnyCompositeIntegrator) = integrator.subintegrators
 
 """
     facet_items(integrator::AnyCompositeIntegrator, sdh)
@@ -418,6 +445,11 @@ single declaring inner's cache is returned unwrapped, mirroring the
 The union is what makes overlap legal: two terms supported on the SAME facet
 are one item declared once and assembled by both inners, which the family's
 declared-twice rejection would otherwise refuse.
+
+The item's tail is the union of the [`facet_item_global_dofs`](@ref) of the
+inners declaring facets on `sdh`, and an inner whose dofs sit elsewhere in it
+than its own declaration has them is told so through
+[`with_global_dof_positions`](@ref).
 """
 function facet_items(integrator::AnyCompositeIntegrator, sdh::SubDofHandler)
     declared = map(sub -> facet_items(sub, sdh), integrator.subintegrators)
@@ -432,12 +464,18 @@ function facet_items(integrator::AnyCompositeIntegrator, sdh::SubDofHandler)
     return sort!(collect(merged); by = facet -> (facet[1], facet[2]))
 end
 
-function setup_facet_item_cache(integrator::AnyCompositeIntegrator, sdh::SubDofHandler)
-    declaring = filter(sub -> !isempty(facet_items(sub, sdh)), integrator.subintegrators)
+setup_facet_item_cache(integrator::AnyCompositeIntegrator, sdh::SubDofHandler) =
+    facet_item_cache(integrator, sdh, facet_item_global_dof_range(integrator, sdh))
+
+function facet_item_cache(integrator::AnyCompositeIntegrator, sdh::SubDofHandler, positions)
+    declaring = _facet_item_subintegrators(integrator, sdh)
     isempty(declaring) && throw(ArgumentError(
         "No sub-integrator of $(nameof(typeof(integrator))) declares `facet_items` for this " *
         "subdomain, so there is no facet-item cache to build."))
-    caches = map(sub -> setup_facet_item_cache(sub, sdh), declaring)
+    tail   = facet_item_global_dofs(integrator, sdh)
+    caches = map(declaring) do sub
+        facet_item_cache(sub, sdh, _inner_positions(facet_item_global_dofs(sub, sdh), tail, positions))
+    end
     length(caches) == 1 && return only(caches)
     return CompositeFacetItemCache(caches, map(sub -> Set{FacetIndex}(facet_items(sub, sdh)), declaring))
 end
@@ -453,12 +491,6 @@ function validate_composite_members(subintegrators::Tuple, allowed::Type, name, 
         "$name needs at least one sub-integrator. An empty composite assembles nothing, " *
         "which is a setup error rather than a no-op."))
     for sub in subintegrators
-        sub isa AbstractCondensedNonlinearIntegrator && throw(ArgumentError(
-            "$(typeof(sub)) carries condensed internal state and cannot be composed. " *
-            "`get_number_of_internal_dofs_per_element` dispatches on the composite cache, " *
-            "which implements it for none of its inners, so the internal dofs would never be " *
-            "allocated and `condense_internal!`'s write-back would have nowhere to land. " *
-            "Assemble the condensed element as its own operator term."))
         sub isa allowed || throw(ArgumentError(
             "$(typeof(sub)) cannot be composed into a $name — $sink_rule. Terms scattering " *
             "into different targets are separate operators, not inners of one composite."))

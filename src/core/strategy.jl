@@ -3,26 +3,31 @@
                                     matrix_type = nothing, sparsity_entries = nothing)
 
 The operator's global matrix as a monolithic sparse matrix over the pattern
-[`create_system_matrix`](@ref) builds from three declarations
-[`BlockedOperatorSpecification`](@ref) shares (the zero-argument form is
-[`FullAssembly`](@ref)'s default):
+[`create_system_matrix`](@ref) builds (the zero-argument form is
+[`FullAssembly`](@ref)'s default).
+
+The entries the integrator's declarations imply are part of the pattern: the
+block over `[celldofs; tail]` of every cell of a subdomain declaring
+[`global_dofs`](@ref) and of every facet item of one declaring
+[`facet_item_global_dofs`](@ref), and the block over the dofs of every
+algebraic item ([`algebraic_items`](@ref)). That is dense per item: an item
+whose kernel fills only part of its block still gets all of it, and the tail
+being the subdomain's, a facet item of one composed term also gets the entries
+to the dofs another term declares there.
+
+The declarations [`BlockedOperatorSpecification`](@ref) shares add to it:
 
 - `algebraic_couplings` — Ferrite coupling descriptors (`CellCoupling`,
-  `FacetCoupling`, `AlgebraicCoupling`) for the entries a
-  [`global_dofs`](@ref) or [`facet_item_global_dofs`](@ref) declaration couples
-  into, never inferred from the dof declaration.
-  A missing descriptor surfaces as Ferrite's missing-sparsity-entry error on
-  the first assembly.
+  `FacetCoupling`, `AlgebraicCoupling`), added to the pattern.
 - `constraint_handler` — sparsity room for the constraint entries
   (`add_constraint_entries!`). Applying the constraints stays the caller's,
   through Ferrite's `apply!`/`apply_assemble!`.
-- `sparsity_entries` — a callable `f(sp, dh)` run on the freshly built pattern
-  after the entries above, for the coupling an ITEM FAMILY introduces and the
-  `DofHandler`'s cell pattern does not carry: an item spanning two cells (an
-  interface/DG traversal, [`item_provider`](@ref)) scatters a block indexed by
-  the dofs of BOTH. `nothing` (the default) adds none. The framework never
-  infers them — which dofs an item couples is the provider's own adjacency — the
-  same doctrine [`global_dofs`](@ref) states for its tail:
+- `sparsity_entries` — a callable `f(sp, dh)` run on the pattern after the
+  entries above, for the coupling a downstream ITEM FAMILY introduces and
+  neither the `DofHandler`'s cell pattern nor the declarations carry: an item
+  spanning two cells (an interface/DG traversal, [`item_provider`](@ref))
+  scatters a block indexed by the dofs of BOTH. `nothing` (the default) adds
+  none:
 
       sparsity_entries = (sp, dh) -> Ferrite.add_interface_entries!(
           sp, dh, nothing; topology = ExclusiveTopology(get_grid(dh)))
@@ -56,7 +61,7 @@ StandardOperatorSpecification(; algebraic_couplings = (), constraint_handler = n
                                  constraint_handler = nothing, sparsity_entries = nothing)
 
 The operator's global matrix as a `BlockMatrix` over the row/column split
-`block_sizes`, allocated from a `BlockSparsityPattern` and the same three
+`block_sizes`, allocated from a `BlockSparsityPattern` and the same pattern
 declarations as [`StandardOperatorSpecification`](@ref). `matrix_type` is
 REQUIRED: this package depends on neither BlockArrays nor SparseMatricesCSR, so
 the user loads them and names the type

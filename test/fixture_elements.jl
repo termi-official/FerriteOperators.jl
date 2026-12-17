@@ -346,6 +346,21 @@ end
 "States NamedTuple for a condensed testbed's trial `u`/committed `uprev` pair."
 condensed_states(u, uprev) = (u = u, q = InternalSource(u), qprev = InternalSource(uprev))
 
+"""
+    linearized(strategy, integrator, dh, states, p = nothing, ctx = nothing)
+
+Operator, Jacobian and residual of `integrator` over `dh` at `states`, condensed
+first where it carries internal state — the reference a composite is compared
+against, term by term.
+"""
+function linearized(strategy, integrator, dh, states, p = nothing, ctx = nothing)
+    op = setup_operator(strategy, integrator, dh; slots = (:u, :q, :qprev))
+    unknown_size(op) > residual_size(op) && condense_internal!(op, states, p, ctx)
+    r = zeros(residual_size(op))
+    update_linearization!(op, r, states, p, ctx)
+    return (; op, J = op.J, r)
+end
+
 ####################################
 ## Condensed power-law relaxation testbed
 ####################################
@@ -561,50 +576,57 @@ if isdefined(Ferrite, :AlgebraicVariable)
 
     struct TyingFacetIntegrator <: AbstractNonlinearIntegrator
         field_name::Symbol
-        variable_name::Symbol
+        variable_names::Vector{Symbol}
         facetset::Set{FacetIndex}
     end
+    TyingFacetIntegrator(field_name, variable_name::Symbol, facetset) =
+        TyingFacetIntegrator(field_name, [variable_name], facetset)
 
     struct TyingFacetCache{FV <: FacetValues} <: FerriteOperators.AbstractSurfaceElementCache
         fv::FV
         range_u::UnitRange{Int}
-        range_p::UnitRange{Int}
+        positions::Vector{Int}   # where the declared dofs sit in the local system
     end
 
     FerriteOperators.facet_item_global_dofs(m::TyingFacetIntegrator, sdh::SubDofHandler) =
-        algebraic_dofs(sdh.dh, m.variable_name)
+        Int[only(algebraic_dofs(sdh.dh, name)) for name in m.variable_names]
     FerriteOperators.setup_element_cache(::TyingFacetIntegrator, ::SubDofHandler) =
         FerriteOperators.EmptyVolumetricElementCache()
-    FerriteOperators.facet_items(m::TyingFacetIntegrator, ::SubDofHandler) = m.facetset
+    # The facet set may span several subdomains; each owns the facets of its cells.
+    FerriteOperators.facet_items(m::TyingFacetIntegrator, sdh::SubDofHandler) =
+        filter(facet -> facet[1] in sdh.cellset, m.facetset)
     function FerriteOperators.setup_facet_item_cache(m::TyingFacetIntegrator, sdh::SubDofHandler)
         ip     = Ferrite.getfieldinterpolation(sdh, m.field_name)
         ip_geo = FerriteOperators.geometric_subdomain_interpolation(sdh)
         fqr    = FacetQuadratureRule{Ferrite.getrefshape(ip)}(2)
-        return TyingFacetCache(FacetValues(fqr, ip, ip_geo),
-                               dof_range(sdh, m.field_name), facet_item_global_dof_range(m, sdh))
+        return TyingFacetCache(FacetValues(fqr, ip, ip_geo), dof_range(sdh, m.field_name),
+                               collect(facet_item_global_dof_range(m, sdh)))
     end
+    FerriteOperators.with_global_dof_positions(c::TyingFacetCache, positions) =
+        TyingFacetCache(c.fv, c.range_u, positions)
     FerriteOperators.duplicate_for_device(device, c::TyingFacetCache) =
-        TyingFacetCache(FerriteOperators.duplicate_for_device(device, c.fv), c.range_u, c.range_p)
+        TyingFacetCache(FerriteOperators.duplicate_for_device(device, c.fv), c.range_u, c.positions)
 
     # One body for all three requests: which buffers it fills is decided on the
-    # request TYPE, so the branches fold away per kernel.
+    # request TYPE, so the branches fold away per kernel. The k-th declared dof
+    # enters with the weight k, so two dofs of one term are told apart.
     function _tying_facet!(req, c::TyingFacetCache, args, lfi)
         reinit!(c.fv, args.cell, lfi)
         uₑ = args.states.u
-        P  = first(c.range_p)
-        p  = uₑ[P]
         for qp in 1:getnquadpoints(c.fv)
             dΓ = getdetJdV(c.fv, qp)
             uq = function_value(c.fv, qp, uₑ, c.range_u)
-            for (i, I) in pairs(c.range_u)
-                Nᵢ = shape_value(c.fv, qp, i) * dΓ
-                req isa Union{ResidualRequest, JacobianResidualRequest} && (req.r[I] += p * Nᵢ)
-                if req isa Union{JacobianRequest{:u}, JacobianResidualRequest}
-                    req.K[I, P] += Nᵢ
-                    req.K[P, I] += Nᵢ
+            for (k, P) in pairs(c.positions)
+                for (i, I) in pairs(c.range_u)
+                    Nᵢ = k * shape_value(c.fv, qp, i) * dΓ
+                    req isa Union{ResidualRequest, JacobianResidualRequest} && (req.r[I] += uₑ[P] * Nᵢ)
+                    if req isa Union{JacobianRequest{:u}, JacobianResidualRequest}
+                        req.K[I, P] += Nᵢ
+                        req.K[P, I] += Nᵢ
+                    end
                 end
+                req isa Union{ResidualRequest, JacobianResidualRequest} && (req.r[P] += k * uq * dΓ)
             end
-            req isa Union{ResidualRequest, JacobianResidualRequest} && (req.r[P] += uq * dΓ)
         end
         return nothing
     end
@@ -718,7 +740,7 @@ if isdefined(Ferrite, :AlgebraicVariable)
         cv::CV
         α::Float64
         range_u::UnitRange{Int}
-        range_p::UnitRange{Int}   # where `p1` sits in the local system; empty when uncoupled
+        range_p::Vector{Int}      # where `p1` sits in the local system; empty when uncoupled
     end
 
     FerriteOperators.global_dofs(m::ReservoirIntegrator{<:Any, true}, sdh::SubDofHandler) =
@@ -728,9 +750,11 @@ if isdefined(Ferrite, :AlgebraicVariable)
         ip     = Ferrite.getfieldinterpolation(sdh, m.field_name)
         ip_geo = FerriteOperators.geometric_subdomain_interpolation(sdh)
         qr     = QuadratureRule{Ferrite.getrefshape(ip)}(m.order)
-        return ReservoirCellCache(CellValues(qr, ip, ip_geo), m.α,
-                                  dof_range(sdh, m.field_name), global_dof_range(m, sdh))
+        return ReservoirCellCache(CellValues(qr, ip, ip_geo), m.α, dof_range(sdh, m.field_name),
+                                  collect(global_dof_range(m, sdh)))
     end
+    FerriteOperators.with_global_dof_positions(c::ReservoirCellCache, positions) =
+        ReservoirCellCache(c.cv, c.α, c.range_u, positions)
 
     FerriteOperators.duplicate_for_device(device, c::ReservoirCellCache) =
         ReservoirCellCache(FerriteOperators.duplicate_for_device(device, c.cv), c.α, c.range_u, c.range_p)
@@ -1183,6 +1207,36 @@ provides the analytic kernel).
         integrator = ChamberIntegrator(cell_integrator; params)
         op = setup_operator(strategy, integrator, dh; slots = (:u, :q, :qprev), kwargs...)
         return (; op, dh, grid, item_dofs = [only(algebraic_dofs(dh, :p1)), only(algebraic_dofs(dh, :p2))])
+    end
+
+    ####################################
+    ## Lumped rows — an algebraic-only term
+    ####################################
+    # One item per entry of `names`, over the algebraic dofs it lists: a
+    # nonlinear coupling of all of the item's dofs, r[i] += s·(k + i)·Σu² + u[i]
+    # for item k, with the Jacobian left to AD. The term has no mesh support.
+
+    struct LumpedRowsIntegrator <: AbstractNonlinearIntegrator
+        names::Vector{Vector{Symbol}}
+        scale::Float64
+    end
+    struct LumpedRowsCache
+        scale::Float64
+    end
+
+    FerriteOperators.algebraic_items(m::LumpedRowsIntegrator, dh::DofHandler) =
+        [Int[only(algebraic_dofs(dh, name)) for name in item] for item in m.names]
+    FerriteOperators.setup_element_cache(::LumpedRowsIntegrator, ::SubDofHandler) =
+        FerriteOperators.EmptyVolumetricElementCache()
+    FerriteOperators.setup_algebraic_cache(m::LumpedRowsIntegrator, ::DofHandler) = LumpedRowsCache(m.scale)
+    FerriteOperators.duplicate_for_device(device, c::LumpedRowsCache) = c
+
+    function FerriteOperators.assemble_algebraic!(req::ResidualRequest, c::LumpedRowsCache, args::AlgebraicArgs)
+        u = args.states.u
+        s = c.scale * sum(abs2, u)
+        for i in eachindex(u)
+            req.r[i] += (args.item.index + i) * s + u[i]
+        end
     end
 
 end

@@ -133,18 +133,33 @@ else
             m2  = StressDrivenIntegrator(var, E, σ̄; analytic = false)
             sdh = dh.subdofhandlers[1]
             @test global_dofs(NonlinearCompositeIntegrator(m, m2), sdh) == gdofs
-            # Two inners must agree — the tail of one local system cannot be
-            # two different dof vectors.
+            # The tail is the union in declaration order, a dof named twice
+            # appearing once.
+            extra = DeclaredGlobalDofs([last(gdofs), 1, 2])
+            @test global_dofs(NonlinearCompositeIntegrator(m, extra), sdh) == [gdofs; 1; 2]
+            # ... while a dof repeated by ONE inner stays an error.
             @test_throws ArgumentError global_dofs(
-                NonlinearCompositeIntegrator(m, DeclaredGlobalDofs([1, 2, 3])), sdh)
+                NonlinearCompositeIntegrator(m, DeclaredGlobalDofs([last(gdofs), last(gdofs)])), sdh)
+
+            # A cache keeps the positions its own declaration gives it where
+            # that declaration leads the tail ...
+            far = DeclaredGlobalDofs([first(setdiff(1:n, celldofs(dh, 1), gdofs))])
+            leading = setup_operator(sequential_strategy(spec), NonlinearCompositeIntegrator(m, far), dh)
+            update_linearization!(leading, zeros(n), u, nothing)
+            @test leading.J ≈ Kref
+            # ... and has to take new ones anywhere else.
+            err = @test_throws ArgumentError setup_operator(
+                sequential_strategy(spec), NonlinearCompositeIntegrator(far, m), dh)
+            @test occursin("with_global_dof_positions", err.value.msg)
         end
 
-        @testset "sparsity declaration is the caller's" begin
-            # Without the coupling descriptor the algebraic rows carry no
-            # off-diagonal entries and Ferrite rejects the first scatter.
-            plain = setup_operator(sequential_strategy(StandardOperatorSpecification()),
-                                   StressDrivenIntegrator(var, E, σ̄), dh)
-            @test_throws Exception update_linearization!(plain, zeros(n), u, nothing)
+        @testset "the pattern follows the declaration" begin
+            # No descriptor: every cell's `[celldofs; tail]` block is in the pattern.
+            inferred = setup_operator(sequential_strategy(StandardOperatorSpecification()),
+                                      StressDrivenIntegrator(var, E, σ̄), dh)
+            update_linearization!(inferred, zeros(n), u, nothing)
+            @test inferred.J ≈ Kref
+            @test nnz(inferred.J) == nnz(Kref)
         end
     end
 

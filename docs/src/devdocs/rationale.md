@@ -479,6 +479,54 @@ one of them across two different storage formats. [`share_pattern`](@ref) and
 invariant. Square components share the group; rectangular members are legal in a
 bag and are never combined.
 
+## Composition across item families
+
+### Why the matrix pattern follows the declarations
+
+**Question.** Who states which entries a [`global_dofs`](@ref),
+[`facet_item_global_dofs`](@ref) or [`algebraic_items`](@ref) declaration
+couples?
+
+**Answer.** The declaration does. The block every declaring item's local system
+spans is part of the pattern.
+
+**Why.** The declaration already names the dofs an item's scatter addresses, so
+a second statement of the same coupling can only agree with it or be wrong, and
+wrong is found at the first assembly rather than at setup.
+
+**Rejected: inferring from the kernels.** Which entries a kernel fills is a
+property of its code, not of anything the framework can read at setup.
+
+### Why a composed term is told where its global dofs sit
+
+**Answer.** An element cache resolves the local indices of its global dofs from
+its own integrator's declaration. A composite whose inners declare different
+dofs lays the union out once and tells each cache whose dofs moved
+([`with_global_dof_positions`](@ref)). The positions reach an inner through
+`cell_term` and `facet_item_cache`, which a composite answers for its inners
+and a router forwards to the sub-integrator claiming the subdomain.
+
+**Why.** The scatter's dof vector is duplicate free, so a dof two terms name
+has one position and the layout is a property of the composition. The term
+still states only its own dofs, and one that is never composed with a
+differently declaring term writes nothing.
+
+**Rejected: a per-inner view of the local system.** It keeps every cache at its
+own layout, and pays for it with a rebuild of every request type per inner —
+downstream kinds included, which is a second extension axis.
+
+### Why algebraic terms are swept one after the other
+
+**Answer.** Each integrator declaring [`algebraic_items`](@ref) is a term with
+its own cache, workspace and partition ([`algebraic_terms`](@ref)).
+
+**Why.** A worker's local buffers are fixed-size, which is what the
+uniform-item-size rule of one declaration buys. Terms of different item sizes
+therefore cannot share a workspace, and separate sweeps cost nothing: an
+algebraic item has no geometry to reinitialize twice. Dofs shared between the
+items of two terms need no partition argument either, since the sweeps do not
+overlap.
+
 ## Scope
 
 ### Why the hub principle bounds what the package owns

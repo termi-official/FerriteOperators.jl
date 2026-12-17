@@ -316,20 +316,10 @@ the `ε̄`-`ε̄` block included. `allocate_element_matrix` and friends keep mea
 the FIELD space, so an element overriding them states `ndofs_per_cell` and
 never the augmented size.
 
-**The sparsity is the caller's declaration.** FerriteOperators does not infer
-which entries the coupling creates from the dof declaration — whether every
-cell couples to the variable, or only one facet set, is a modelling statement
-only the caller can make. It travels as a Ferrite coupling descriptor on the
-operator specification:
-
-```julia
-coupling = CellCoupling(1:getncells(grid); algebraic_coupling = ((:u, :εbar), (:εbar, :εbar)))
-spec     = StandardOperatorSpecification(; algebraic_couplings = (coupling,))
-strategy = AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), SequentialCPUDevice())
-```
-
-A missing descriptor is not silent: it surfaces as Ferrite's
-missing-sparsity-entry error on the first assembly.
+**The sparsity follows the declaration.** The block over
+`[celldofs(cell); the declared dofs]` of every cell of the subdomain is part of
+the operator's pattern. That is dense per item: an element that fills only part
+of its block still gets all of it.
 
 Setup raises the restrictions this layout implies. [`ColoredScheduling`](@ref)
 is rejected — coloring works by giving no two items of a color a shared dof,
@@ -360,6 +350,13 @@ the one route a surface term takes:
 ```julia
 FerriteOperators.facet_items(m::MyIntegrator, sdh::SubDofHandler) = getfacetset(get_grid(sdh.dh), "endocardium")
 FerriteOperators.setup_facet_item_cache(m::MyIntegrator, sdh::SubDofHandler) = MyFacetCache(...)
+```
+
+A boundary-only integrator has no cell term and says so, a missing
+`setup_element_cache` method being a setup error:
+
+```julia
+FerriteOperators.setup_element_cache(::MyBoundaryIntegrator, ::SubDofHandler) = EmptyVolumetricElementCache()
 ```
 
 **THE DECLARED SET IS THE TRAVERSAL.** A term supported on a small fraction of
@@ -404,11 +401,11 @@ end
 
 **Its own declaration, not the cell family's.** Each family sizes its local
 system from its own hook, so a tying term leaves the subdomain's cell sweep in
-the field space. Two consequences: the coupling sparsity is declarable over the
-tying facets alone (Ferrite's `FacetCoupling`) instead of every cell of the
-subdomain, and a condensed volumetric element may sit beside the tying term —
-the [`ADElementCache`](@ref) rejection of condensed elements applies to
-[`global_dofs`](@ref).
+the field space. Two consequences: the coupling sparsity is that of the facet
+items alone — the block over `[celldofs(cell); the declared dofs]` of every
+owning cell — instead of every cell of the subdomain, and a condensed volumetric
+element may sit beside the tying term — the [`ADElementCache`](@ref) rejection
+of condensed elements applies to [`global_dofs`](@ref).
 
 **Sensitivities.** A facet-item term enters the sensitivity sweeps (see
 [Sensitivities](operators.md#Sensitivities)). The no-AD-fallback rule of
@@ -422,7 +419,8 @@ missing method.
 [`NonlinearCompositeIntegrator`](@ref) and its siblings: the composite declares
 the union of the inners' facets and gates the fan-out per inner, so terms on
 overlapping sets — a boundary spring and a dashpot on the same surface — share
-one item and one traversal (see [Composition](#Composition)).
+one item and one traversal, and each keeps its own tail (see
+[Composition](#Composition)).
 
 One thing a facet item deliberately does not do: it never calls
 [`reinit_values!`](@ref) — a facet kernel reinitializes its own `FacetValues`
@@ -483,22 +481,17 @@ ForwardDiff seeding.
 
 Items of one declaration must be **uniformly sized**, which is what keeps a
 worker's local buffers fixed-size; the check is a setup error naming the
-offending item. Items usually *share* dofs (several rows on one lumped
+offending item. Terms with items of another size are separate declarations on
+separate integrators, stacked in a composite (see [Composition](#Composition)).
+Items usually *share* dofs (several rows on one lumped
 unknown), and that is what fixes the scheduling: [`SequentialScheduling`](@ref)
 puts the whole family in one chunk and lets the atomic scatter resolve the
 collisions, while [`ColoredScheduling`](@ref) — whose promise is that no two
 items of a barrier share a dof — can only run **one item per barrier**. The
 partition is derived, not rejected.
 
-The sparsity is the caller's here too. Entries between two algebraic variables
-travel as an `AlgebraicCoupling`; diagonal entries are always allocated, so only
-the off-diagonal ones need declaring:
-
-```julia
-spec = StandardOperatorSpecification(;
-    algebraic_couplings = (CellCoupling(1:getncells(grid); algebraic_coupling = ((:u, :p1),)),
-                           AlgebraicCoupling(; algebraic_coupling = ((:p1, :p2),))))
-```
+The sparsity follows the declaration here too: the entries between the dofs of
+one item are part of the operator's pattern.
 
 Two consequences of an item having no cell. An [`InternalSource`](@ref) slot
 gathers the item's own [`internal_variable_range`](@ref) — EMPTY unless the
@@ -562,6 +555,7 @@ this family's standing limitation.
 |---|---|---|---|
 | an item is | one cell of the subdomain | one owning cell with all of its declared facets | one vector of global dofs, no mesh support |
 | local system | `[celldofs(cell); global dofs]` ([`global_dofs`](@ref)) | the same, owning-cell-shaped ([`facet_item_global_dofs`](@ref)) | `n × n` over the item's own `n` dofs |
+| several terms in a composite | one element, one local system | one item per owning cell, one local system | one sweep per term ([`algebraic_terms`](@ref)) |
 | [`ColoredScheduling`](@ref) | Ferrite's cell coloring; rejected once [`global_dofs`](@ref) are declared | the owning cells' coloring, restricted to the declared set; rejected once [`facet_item_global_dofs`](@ref) are declared | derived as one item per barrier |
 | sensitivities | analytic kernel or the [`ADElementCache`](@ref) fallback | included, but **analytic-only** | analytic kernel or the [`ADElementCache`](@ref) fallback |
 | functional hook | [`evaluate_cell_functional`](@ref) | [`evaluate_facet_functional`](@ref), over the declared facets alone | [`evaluate_algebraic_functional`](@ref) |
@@ -771,19 +765,23 @@ is analytic-first there too.
 ## Composition
 
 [`NonlinearCompositeIntegrator`](@ref) and its bilinear/linear siblings stack
-several sub-integrators over one domain into a single element:
+several sub-integrators into a single operator:
 
 ```julia
 setup_operator(strategy, BilinearCompositeIntegrator(mass, diffusion), dh)
 ```
 
-The request carries the buffers, so one generic fan-out serves every request
-type, and each inner receives its own [`query_cell_parameters`](@ref) view.
-Empty caches are dropped when the composition is built, so an all-empty
-composition collapses to the empty cache and a single surviving cache is
-returned unwrapped — the engine's empty-cache fast path survives
-composition. Composed inners must agree on their quadrature rule; a
-`getnquadpoints` query on a disagreeing composite throws.
+A sub-integrator contributes to the item families it declares and to no other.
+One without a cell term returns `EmptyVolumetricElementCache()` from its
+`setup_element_cache`.
+
+**Cell terms** over one domain become a single element. The request carries the
+buffers, so one generic fan-out serves every request type, and each inner
+receives its own [`query_cell_parameters`](@ref) view. Empty caches are dropped
+when the composition is built, so an all-empty composition collapses to the
+empty cache and a single surviving cache is returned unwrapped — the engine's
+empty-cache fast path survives composition. Composed inners must agree on their
+quadrature rule; a `getnquadpoints` query on a disagreeing composite throws.
 
 The scope bound is same-(context, sink) multiphysics on **one** domain: terms
 evaluated at different contexts or scattered into different targets are
@@ -792,25 +790,39 @@ field so there is nowhere to smuggle a per-inner context or weight. No values
 objects are shared by construction — deliberate sharing stays an element-side
 concern.
 
-Construction is rejected loudly for an empty tuple, for a sub-integrator with
-condensed internal state (composing condensed elements is not supported), and
-for cross-sink mixes. A **bilinear** inner inside a nonlinear composite is
-legitimate — the operator a bilinear form induces scatters into the same
-matrix and residual — whereas an [`AbstractLinearIntegrator`](@ref) describes a
-load form, whose sink is a vector alone, and never composes into a nonlinear or
-bilinear operator. Nested composites are flattened at construction.
+Construction is rejected loudly for an empty tuple and for cross-sink mixes. A
+**bilinear** inner inside a nonlinear composite is legitimate — the operator a
+bilinear form induces scatters into the same matrix and residual — whereas an
+[`AbstractLinearIntegrator`](@ref) describes a load form, whose sink is a
+vector alone, and never composes into a nonlinear or bilinear operator. Nested
+composites are flattened at construction.
 
-The inners share one local system, so they share its tail: a composite's
-[`global_dofs`](@ref) are what its inners declare. Silent inners (the default
-`()`) read the tail a declaring inner puts there; two inners declaring
-*different* dofs is an `ArgumentError` at setup, there being no unambiguous
-tail for the composed local system to have. Each family answers from its own
-hook, by the same rule: a composite's [`facet_item_global_dofs`](@ref) is
-derived from the inners exactly as its [`global_dofs`](@ref) is, and neither
-declaration leaks into the other family's local system.
+A cell term with **condensed internal state** composes with facet and algebraic
+terms, its internal dofs laid out as they are outside the composite. Next to a
+second cell term on the same subdomain it is a setup error: the internal dofs
+of a cell belong to one cell cache.
 
-Facet-item terms compose too: a composite declares the **sorted union** of its
-inners' [`facet_items`](@ref), and the [`CompositeFacetItemCache`](@ref) it
+**The tail is the union of the inners' declarations.** The inners share one
+local system, so a composite's [`global_dofs`](@ref) are what its inners
+declare, in declaration order, a dof named by two of them appearing once. Each
+family answers from its own hook, by the same rule: a composite's
+[`facet_item_global_dofs`](@ref) is the union over the inners declaring facet
+items on the subdomain, and neither declaration leaks into the other family's
+local system. An inner reads the dofs it declares. Its cache resolved their
+local indices from its own declaration ([`global_dof_range`](@ref)); where the
+union puts them elsewhere, the composite hands the cache their positions at
+setup:
+
+```julia
+FerriteOperators.with_global_dof_positions(c::MyTyingCache, positions) =
+    MyTyingCache(c.fv, c.range_u, positions)
+```
+
+A cache without the method is a setup error there, and only there — a term that
+is the first to declare, or the only one, needs none.
+
+**Facet-item terms** compose too: a composite declares the **sorted union** of
+its inners' [`facet_items`](@ref), and the [`CompositeFacetItemCache`](@ref) it
 builds gates the fan-out on each inner's own set — an inner integrates exactly
 the facets it declared. Taking the union is what makes two terms
 supported on the *same* facet legal: they are one item, declared once and
@@ -818,26 +830,44 @@ assembled by both. Inners declaring nothing contribute to neither the
 declaration nor the cache, so an all-silent composite keeps the additive `()`
 default and a single declaring inner's cache is returned unwrapped.
 
+**Algebraic terms** stay apart: every inner declaring [`algebraic_items`](@ref)
+is a term of its own ([`algebraic_terms`](@ref)), with its own cache, its own
+item size and its own sweep. Dofs shared between the items of two terms need no
+care under any scheduling, the terms being swept one after the other. One
+restriction: an algebraic cache carrying condensed internal state has to be the
+operator's only algebraic term.
+
 [`CompositeVolumetricElementCache`](@ref) and
 [`CompositeFacetItemCache`](@ref) are the caches these integrators build, and
 remain available for hand-built compositions.
-
-Routing and composition compose in one order — a `*MultiDomainIntegrator`
-whose values are composite integrators. A composite of routers is not
-supported.
 
 [`NonlinearMultiDomainIntegrator`](@ref) and its bilinear/linear siblings map
 **volumetric cellset names** to integrators, so one operator can carry
 different physics per subdomain. A name claims the subdomain whose cells lie
 in that cellset, and it resolves everything that subdomain declares — its
 element cache, its facet items and their surface cache, its global dofs;
-facetset names take no part in routing. Resolution runs once
-per operator setup; an unclaimed subdomain, an ambiguous claim, or a declared
-name claiming nothing is an `ArgumentError` there, never a silently empty
-contribution. It samples each subdomain's first cell, so the requirement that
-a subdomain lie *entirely* within one declared cellset is an assumption in
-production and a checked, cell-exact rejection under
+facetset names take no part in routing. Algebraic items are declared over the
+whole `DofHandler` and so are not routed: at most one of the integrators may
+declare any. Resolution runs at operator setup; an unclaimed subdomain, an
+ambiguous claim, or a declared name claiming nothing is an `ArgumentError`
+there, never a silently empty contribution. It samples each subdomain's first
+cell, so the requirement that a subdomain lie *entirely* within one declared
+cellset is an assumption in production and a checked, cell-exact rejection under
 [`FerriteOperators.debug_mode`](@ref).
+
+Routing and composition compose in both orders. A router's values may be
+composites, and a router may sit in a composite beside terms that are declared
+once for the whole handler — a facet term whose [`facet_items`](@ref) answers
+per subdomain, algebraic terms:
+
+```julia
+cells = NonlinearMultiDomainIntegrator(Dict("myocardium" => active, "valve_ring" => passive))
+NonlinearCompositeIntegrator(cells, chamber_tying, circulation)
+```
+
+The router claims the cell term of every subdomain, the terms beside it claim
+none, and each subdomain's facet items are the union of what its sub-integrator
+and those terms declare there.
 
 ## Functionals
 

@@ -387,11 +387,11 @@ Two structural consequences of a local system spanning more than one cell:
   continuous space share the dofs on their common facet, so a two-sided item
   over one repeats them; the family's space is discontinuous, or the item's
   sides do not touch.
-- The entries that window addresses are not in the `DofHandler`'s cell pattern,
-  and the framework never infers them. Declare them through the operator
-  specification's `sparsity_entries`
-  ([`StandardOperatorSpecification`](@ref)) — the same doctrine
-  [`global_dofs`](@ref) states for its tail.
+- The entries that window addresses are not in the `DofHandler`'s cell pattern.
+  The pattern follows the DECLARATIONS of the shipped families
+  ([`add_item_entries!`](@ref)) and never a provider's own
+  adjacency, so declare them through the operator specification's
+  `sparsity_entries` ([`StandardOperatorSpecification`](@ref)).
 
 **New item FAMILIES** — the two seams above narrow what the CELL family
 positions on and enumerates, which is all a family riding the cell route needs.
@@ -412,8 +412,8 @@ FerriteOperators.setup_family_caches(::MyFamily, strategy, integrator, dh, share
 
 The tuple REPLACES the default, which derives `CellFamily()` always,
 [`FacetItemFamily`](@ref) where a subdomain declares [`facet_items`](@ref) and
-[`AlgebraicItemFamily`](@ref) where the handler declares
-[`algebraic_items`](@ref). So an integrator returning only its own marker
+[`AlgebraicItemFamily`](@ref) where the handler has
+[`algebraic_terms`](@ref). So an integrator returning only its own marker
 carries only that family — the cells are not swept — and one returning
 `(CellFamily(), MyFamily())` carries both, cells first. That order is the order
 of `engine.subdomain_caches`, which the reduction determinism contract rests on.
@@ -439,10 +439,11 @@ matrix through a driver of its own. Both adopt the iteration seams above and
 keep their own entry points.
 
 Two scope limits. The composite and multi-domain wrappers forward
-[`facet_items`](@ref) and [`algebraic_items`](@ref), so a wrapped
-sub-integrator's BUILT-IN families are carried through the default above — but
-they do not forward [`item_families`](@ref): a wrapper's own answer is the
-operator's. And a family whose subdomain caches are not cell-shaped builds them
+[`facet_items`](@ref) and name their sub-integrators
+([`subintegrators`](@ref)), whose [`algebraic_items`](@ref) declarations are
+the operator's [`algebraic_terms`](@ref), so a wrapped sub-integrator's BUILT-IN
+families are carried through the default above — but they do not forward
+[`item_families`](@ref): a wrapper's own answer is the operator's. And a family whose subdomain caches are not cell-shaped builds them
 from names this package does not export; a downstream family with cell-shaped
 caches answers with the [`CellFamily`](@ref) method instead.
 

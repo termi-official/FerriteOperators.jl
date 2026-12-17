@@ -39,9 +39,9 @@ else
         monolithic = AssemblyStrategy(
             FullAssembly(StandardOperatorSpecification(; algebraic_couplings = (coupling,))),
             SequentialScheduling(), SequentialCPUDevice())
+        # No descriptor: the blocked pattern follows the `global_dofs` declaration.
         blocked_spec = BlockedOperatorSpecification(
-            [nu, nalg], BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}};
-            algebraic_couplings = (coupling,))
+            [nu, nalg], BlockMatrix{Float64, Matrix{SparseMatrixCSR{1, Float64, Int}}})
         blocked = AssemblyStrategy(FullAssembly(blocked_spec), SequentialScheduling(), SequentialCPUDevice())
 
         integrator = StressDrivenIntegrator(var, E, σ̄)
