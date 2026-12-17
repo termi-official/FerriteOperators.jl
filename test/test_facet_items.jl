@@ -891,6 +891,7 @@ if isdefined(Ferrite, :AlgebraicVariable)
             @test unknown_size(whole.op) == ndofs(dh) + n_internal
             # The handler is available before any operator is, for sizing the solution.
             @test ndofs(setup_internal_variable_handler(NonlinearCompositeIntegrator(terms...), dh)) == n_internal
+            @test only(methods(setup_internal_variable_handler)).nargs == 3
             @test whole.J ≈ sum(part.J for part in parts)
             @test whole.r ≈ sum(part.r for part in parts)
         end

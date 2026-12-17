@@ -376,11 +376,10 @@ end
     resolve_algebraic_domains(integrator, dh, declared_kinds) -> Vector of (; integrator, cache, items)
 
 The [`algebraic_terms`](@ref) of `integrator` resolved and validated once,
-before [`setup_internal_variable_handler`](@ref) or any decoration: per term
+before the [`InternalVariableHandler`](@ref) or any decoration: per term
 the declaring integrator, the raw cache [`setup_algebraic_cache`](@ref) built
-and the resolved item dof vectors — what
-[`setup_internal_variable_handler`](@ref) needs to size a condensed algebraic
-cache's item block, and what the [`AlgebraicItemFamily`](@ref)'s
+and the resolved item dof vectors — what the handler needs to size a condensed
+algebraic cache's item block, and what the [`AlgebraicItemFamily`](@ref)'s
 [`setup_family_caches`](@ref) method needs to finish the domains. It rides
 `shared.algebraic_domains` from there.
 

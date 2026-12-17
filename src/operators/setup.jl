@@ -201,27 +201,27 @@ end
 
 """
     setup_internal_variable_handler(integrator, dh)
-    setup_internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
 
-Build the [`InternalVariableHandler`](@ref) from what the resolved caches
-declare. `cell_integrators` holds, per subdomain, the integrator whose
-`setup_element_cache` built the entry of `element_caches`, and
-`algebraic_domains` is [`resolve_algebraic_domains`](@ref)'s result. Each count
-hook is asked of the integrator that built the cache.
+The [`InternalVariableHandler`](@ref) an operator for `integrator` over `dh`
+lays out, for a caller that needs the size of the solution vector before it
+sets the operator up.
 
-The two-argument form builds the caches itself and returns the handler an
-operator for `integrator` over `dh` lays out — for a caller that needs the size
-of the solution vector before it sets the operator up.
-
-Whether a block is REAL (an offsets array) or the placeholder (`nothing`) is
-decided per block by the caches — [`has_internal_state`](@ref) AND an
+Whether a block is real (an offsets array) or the placeholder (`nothing`) is
+decided per block by the caches — [`has_internal_state`](@ref) and an
 implemented dof-count hook
 ([`get_number_of_internal_dofs_per_element`](@ref) /
-[`get_number_of_internal_dofs_per_algebraic_item`](@ref)) — not by the
-integrator's type: the cell and item blocks are independent, and either or
-both can be real at once (the layout-collision case).
+[`get_number_of_internal_dofs_per_algebraic_item`](@ref)). The cell and item
+blocks are independent, and either or both can be real.
 """
-function setup_internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
+function setup_internal_variable_handler(integrator, dh)
+    terms = [cell_term(integrator, sdh, global_dof_range(integrator, sdh)) for sdh in dh.subdofhandlers]
+    return _internal_variable_handler(map(first, terms), map(last, terms),
+                                      resolve_algebraic_domains(integrator, dh, ()), dh)
+end
+
+# `cell_integrators[i]` is the integrator whose `setup_element_cache` built
+# `element_caches[i]`, the one its count hook is asked with.
+function _internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
     needs_cells = any(zip(cell_integrators, dh.subdofhandlers, element_caches)) do (integrator, sdh, cache)
         _declares_internal_dofs(get_number_of_internal_dofs_per_element, integrator, cache, sdh)
     end
@@ -231,12 +231,6 @@ function setup_internal_variable_handler(cell_integrators, element_caches, algeb
     cell_len = cell_offsets === nothing ? 0 : cell_offsets[end]
     item_len = item_offsets === nothing ? 0 : item_offsets[end]
     return InternalVariableHandler(cell_offsets, item_offsets, ndofs(dh), cell_len + item_len)
-end
-
-function setup_internal_variable_handler(integrator, dh)
-    terms = [cell_term(integrator, sdh, global_dof_range(integrator, sdh)) for sdh in dh.subdofhandlers]
-    return setup_internal_variable_handler(map(first, terms), map(last, terms),
-                                           resolve_algebraic_domains(integrator, dh, ()), dh)
 end
 
 # The sweep kind an operator of `form` resolves its iterator and item set for.
@@ -684,7 +678,7 @@ function setup_engine(strategy::AbstractAssemblyStrategy, integrator, dh::Abstra
         validate_element_cache(cache, declared_kinds; iterator_type = typeof(assembly_iterator(kind, cache, sdh)))
     end
     algebraic_domains = resolve_algebraic_domains(integrator, dh, declared_kinds)
-    ivh               = setup_internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
+    ivh               = _internal_variable_handler(cell_integrators, element_caches, algebraic_domains, dh)
     needs_sensitivity = needs_ad_decoration(integrator)
     assert_device_internal_state_supported(strategy.device, ivh)
     shared            = (; slots = declared_slots, needs_sensitivity, ivh, ad_backend, declared_kinds,
