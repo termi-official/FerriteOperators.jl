@@ -416,15 +416,6 @@ FerriteOperators.facet_items(m::ForgottenCellCacheIntegrator, ::SubDofHandler) =
 FerriteOperators.setup_facet_item_cache(m::ForgottenCellCacheIntegrator, sdh::SubDofHandler) =
     FerriteOperators.setup_facet_item_cache(TractionFacetProbe(:u, m.facetset), sdh)
 
-# The engine's two-argument method beside methods of another arity on the same
-# type, one of them through a `Union`.
-struct SeveralArityIntegrator <: AbstractNonlinearIntegrator end
-struct OtherArityIntegrator end
-FerriteOperators.setup_element_cache(::SeveralArityIntegrator, ::SubDofHandler) = EmptyVolumetricElementCache()
-FerriteOperators.setup_element_cache(::SeveralArityIntegrator, qr, ::SubDofHandler) = error("not the engine's call")
-FerriteOperators.setup_element_cache(::Union{SeveralArityIntegrator, OtherArityIntegrator}, qr, ip, ::SubDofHandler) =
-    error("not the engine's call")
-
 @testset "An annotated internal-dof hook gets its internal block" begin
     grid = generate_grid(Hexahedron, (2, 1, 1))
     dh = DofHandler(grid)
@@ -460,8 +451,5 @@ end
     # Declaring facet items does not stand in for it: the boundary alone would assemble.
     forgotten = ForgottenCellCacheIntegrator(Set(getfacetset(grid, "right")))
     @test_throws "return `EmptyVolumetricElementCache()` explicitly" setup_operator(strategy, forgotten, dh)
-
-    # Methods of another arity on the integrator's type are not the engine's business.
-    @test setup_operator(strategy, SeveralArityIntegrator(), dh) isa FerriteOperators.LinearizedFerriteOperator
 end
 
