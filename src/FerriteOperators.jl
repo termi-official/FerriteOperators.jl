@@ -215,7 +215,7 @@ export with_element_mapping, element_action_row, element_scatter_length
 export cooperative_lattice_dim, cooperative_group_size, cooperative_scratch_shape
 export cooperative_load!, cooperative_stage!, cooperative_store!
 export AbstractSchedulingPolicy, SequentialScheduling, ColoredScheduling
-export StandardOperatorSpecification, BlockedOperatorSpecification
+export OperatorPattern, StandardOperatorSpecification, BlockedOperatorSpecification
 
 export assembly_iterator, device_assembly_iterator, position_item, position_iterator
 export additional_iteration_kinds

@@ -112,8 +112,8 @@ What the device covers is CELL items, under either scheduling.
 [`SequentialScheduling`](@ref) scatters atomically and needs no coloring, but
 its accumulation order varies between runs; [`ColoredScheduling`](@ref) repeats
 bit for bit. Everything outside that slice — other item families,
-condensed state, nonlinear integrators, blocked or constrained specifications,
-and so on — is rejected at setup with a message naming the limitation;
+condensed state, nonlinear integrators, blocked specifications, constrained
+patterns, and so on — is rejected at setup with a message naming the limitation;
 [`KernelAbstractionsDevice`](@ref) lists them.
 
 An element cache reaches the device by declaring which of its fields are

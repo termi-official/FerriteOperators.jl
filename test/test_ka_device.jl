@@ -184,12 +184,12 @@ struct FakeGPUBackend end
         @test occursin("BlockedOperatorSpecification", err.value.msg)
     end
 
-    @testset "rejects constraints on the specification" begin
+    @testset "rejects constraints on the pattern" begin
         ch = ConstraintHandler(dh)
         add!(ch, Dirichlet(:u, getfacetset(Ferrite.get_grid(dh), "left"), (x, t) -> 0.0))
         close!(ch)
         strategy = AssemblyStrategy(
-            FullAssembly(StandardOperatorSpecification(; constraint_handler = ch)),
+            FullAssembly(StandardOperatorSpecification(; pattern = OperatorPattern(; constraint_handler = ch))),
             ColoredScheduling(), ka_device())
         err = @test_throws ArgumentError setup_operator(strategy, bilinear, dh)
         @test occursin("constraint_handler", err.value.msg)

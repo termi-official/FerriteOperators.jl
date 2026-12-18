@@ -47,10 +47,10 @@ not export).
 # Use
 
 Assembling (the reference arm) — the interior-facet coupling is not in the
-`DofHandler`'s cell pattern, so the specification declares it:
+`DofHandler`'s cell pattern, so the operator pattern declares it:
 
 ```julia
-spec = StandardOperatorSpecification(; sparsity_entries = interior_facet_entries!)
+spec = StandardOperatorSpecification(; pattern = OperatorPattern(; entries = interior_facet_entries!))
 op = setup_operator(AssemblyStrategy(SequentialCPUDevice(); form = FullAssembly(spec)),
                     SIPGDiffusionIntegrator(1.0, 10.0, QuadratureRuleCollection(2),
                                             FerriteOperators.FacetQuadratureRuleCollection(2), :u),
@@ -449,8 +449,8 @@ end
 
 The sparsity entries an interior-facet traversal couples and the `DofHandler`'s
 cell pattern does not carry: both off-diagonal blocks of every interior facet's
-`2Nb × 2Nb` system. Pass it as `StandardOperatorSpecification`'s
-`sparsity_entries` to assemble a [`SIPGDiffusionIntegrator`](@ref).
+`2Nb × 2Nb` system. Pass it as the `entries` of the `OperatorPattern` to
+assemble a [`SIPGDiffusionIntegrator`](@ref).
 
 It derives the interior facets from the grid's topology, the same set
 `setup_element_cache` derives the items from, and rebuilds that topology per

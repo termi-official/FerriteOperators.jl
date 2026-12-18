@@ -91,7 +91,7 @@ dg_probe(dh) = Float64[sin(0.7i) + 0.2cos(1.3i) for i in 1:ndofs(dh)]
 dg_action(op, u) = (y = zeros(length(u)); mul!(y, op, u); y)
 
 dg_assembling_strategy() = AssemblyStrategy(SequentialCPUDevice();
-    form = FullAssembly(StandardOperatorSpecification(; sparsity_entries = interior_facet_entries!)))
+    form = FullAssembly(StandardOperatorSpecification(; pattern = OperatorPattern(; entries = interior_facet_entries!))))
 
 dg_sequential(storage; scheduling = ColoredScheduling()) =
     AssemblyStrategy(MatrixFreeAction(; storage), scheduling, SequentialCPUDevice())

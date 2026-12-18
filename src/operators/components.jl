@@ -23,7 +23,7 @@ combine!(W, comps, (Jdu = 1 / Δt, Ju = 1.0))   # backward Euler Newton matrix
 function allocate_components(op, names::NTuple{N, Symbol}) where {N}
     N == 0 && throw(ArgumentError("A component bag needs at least one name."))
     allunique(names) || throw(ArgumentError("Component names must be unique, got $names."))
-    A = create_system_matrix(op.engine)
+    A = create_system_matrix(op.engine, op.integrator)
     return NamedTuple{names}((A, ntuple(_ -> share_pattern(A), N - 1)...))
 end
 

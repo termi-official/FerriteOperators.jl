@@ -13,7 +13,7 @@
 #   3 required accessors — `Ferrite.cellid`, `iterator_dofs`, `iterator_handler`
 #   2 partition methods  — `compute_partition` for the two scheduling policies
 #   1 duplication method — `duplicate_for_device`, for the threaded CPU route
-#   1 declaration        — `sparsity_entries`, the entries a two-sided item
+#   1 declaration        — the pattern's `entries`, the entries a two-sided item
 #                          couples and the cell pattern does not carry
 #   1 family marker      — `JumpPairFamily`, the type the registration dispatches on
 #   2 registration methods — `item_families`, `setup_family_caches`

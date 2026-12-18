@@ -125,7 +125,7 @@ end
 
     @testset "Jacobian w.r.t. a named slot" begin
         states = (u = u, du = du)
-        Ju  = FerriteOperators.create_system_matrix(op.engine)
+        Ju  = FerriteOperators.create_system_matrix(op.engine, op.integrator)
         Jdu = share_pattern(Ju)
         assemble_slot_jacobian!(Ju,  op, JacobianKind{:u}(),  states, nothing, ctx)
         assemble_slot_jacobian!(Jdu, op, JacobianKind{:du}(), states, nothing, ctx)

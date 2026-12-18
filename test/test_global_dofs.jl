@@ -42,7 +42,11 @@ else
     @testset "Elements with global dofs" begin
         testbed = stress_driven_testbed((3, 3))
         (; dh, var, coupling, E, σ̄) = testbed
-        spec  = StandardOperatorSpecification(; algebraic_couplings = (coupling,))
+        # The operator of `integrator` on the pattern of its own declarations
+        # plus the coupling descriptor.
+        coupled_operator(integrator; scheduling = SequentialScheduling(), device = SequentialCPUDevice()) =
+            setup_operator(AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern = OperatorPattern(;
+                integrators = (integrator,), algebraic_couplings = (coupling,)))), scheduling, device), integrator, dh)
         n     = ndofs(dh)
         gdofs = algebraic_dofs(dh, :εbar)
         Kref, fref = stress_driven_reference(testbed)
@@ -58,7 +62,7 @@ else
         end
 
         @testset "analytic element against the Ferrite reference" begin
-            op = setup_operator(sequential_strategy(spec), StressDrivenIntegrator(var, E, σ̄), dh)
+            op = coupled_operator(StressDrivenIntegrator(var, E, σ̄))
             r  = zeros(n)
             update_linearization!(op, r, u, nothing)
             @test op.J ≈ Kref
@@ -75,8 +79,7 @@ else
             # Only the residual kernel is analytic here, so every entry of the
             # augmented Jacobian — the tail block included — comes out of the
             # padded ForwardDiff buffers.
-            opad = setup_operator(sequential_strategy(spec),
-                                  StressDrivenIntegrator(var, E, σ̄; analytic = false), dh)
+            opad = coupled_operator(StressDrivenIntegrator(var, E, σ̄; analytic = false))
             r = zeros(n)
             update_linearization!(opad, r, u, nothing)
             @test opad.J ≈ Kref
@@ -86,9 +89,8 @@ else
         end
 
         @testset "parallel device with atomic scatter" begin
-            opseq = setup_operator(sequential_strategy(spec), StressDrivenIntegrator(var, E, σ̄), dh)
-            oppar = setup_operator(AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), PolyesterDevice(min_items_per_worker = 2)),
-                                   StressDrivenIntegrator(var, E, σ̄), dh)
+            opseq = coupled_operator(StressDrivenIntegrator(var, E, σ̄))
+            oppar = coupled_operator(StressDrivenIntegrator(var, E, σ̄); device = PolyesterDevice(min_items_per_worker = 2))
             rs = zeros(n); update_linearization!(opseq, rs, u, nothing)
             rp = zeros(n); update_linearization!(oppar, rp, u, nothing)
             @test oppar.J ≈ opseq.J
@@ -97,8 +99,7 @@ else
 
         @testset "rejected strategies" begin
             m = StressDrivenIntegrator(var, E, σ̄)
-            @test_throws ArgumentError setup_operator(
-                AssemblyStrategy(FullAssembly(spec), ColoredScheduling(), SequentialCPUDevice()), m, dh)
+            @test_throws ArgumentError coupled_operator(m; scheduling = ColoredScheduling())
         end
 
         @testset "MatrixFreeAction rejects a global-dof declaration" begin
@@ -118,13 +119,12 @@ else
         @testset "declaration validation" begin
             # Checked against the handler before any cache is built: out of
             # bounds, repeated, or overlapping the cell dofs.
-            strategy = sequential_strategy(spec)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredGlobalDofs([n + 1]), dh)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredGlobalDofs([0]), dh)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredGlobalDofs([n, n]), dh)
-            @test_throws ArgumentError setup_operator(strategy, DeclaredGlobalDofs([celldofs(dh, 1)[1]]), dh)
+            @test_throws ArgumentError coupled_operator(DeclaredGlobalDofs([n + 1]))
+            @test_throws ArgumentError coupled_operator(DeclaredGlobalDofs([0]))
+            @test_throws ArgumentError coupled_operator(DeclaredGlobalDofs([n, n]))
+            @test_throws ArgumentError coupled_operator(DeclaredGlobalDofs([celldofs(dh, 1)[1]]))
             # A well-formed declaration passes the same route.
-            @test setup_operator(strategy, DeclaredGlobalDofs(collect(gdofs)), dh) isa
+            @test coupled_operator(DeclaredGlobalDofs(collect(gdofs))) isa
                 FerriteOperators.AbstractNonlinearOperator
         end
 
@@ -144,12 +144,11 @@ else
             # A cache keeps the positions its own declaration gives it where
             # that declaration leads the tail ...
             far = DeclaredGlobalDofs([first(setdiff(1:n, celldofs(dh, 1), gdofs))])
-            leading = setup_operator(sequential_strategy(spec), NonlinearCompositeIntegrator(m, far), dh)
+            leading = coupled_operator(NonlinearCompositeIntegrator(m, far))
             update_linearization!(leading, zeros(n), u, nothing)
             @test leading.J ≈ Kref
             # ... and has to take new ones anywhere else.
-            err = @test_throws ArgumentError setup_operator(
-                sequential_strategy(spec), NonlinearCompositeIntegrator(far, m), dh)
+            err = @test_throws ArgumentError coupled_operator(NonlinearCompositeIntegrator(far, m))
             @test occursin("with_global_dof_positions", err.value.msg)
         end
 

@@ -188,7 +188,7 @@ coloring, so the parallel route is atomic scatter under
 [`SequentialScheduling`](@ref).
 
 The sparsity entries of every cell's `[celldofs; declared dofs]` block are part
-of the operator's pattern ([`StandardOperatorSpecification`](@ref)).
+of the operator's pattern ([`OperatorPattern`](@ref)).
 """
 global_dofs(integrator, sdh) = ()
 

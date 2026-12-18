@@ -294,7 +294,10 @@ else
     @testset "Facet items coupling to a global dof (the tying shape)" begin
         testbed = tying_facet_testbed()
         (; dh, coupling, integrator, pdof) = testbed
-        spec = StandardOperatorSpecification(; algebraic_couplings = (coupling,))
+        # A specification over `integrator`'s own pattern plus the cell coupling.
+        coupled(integrator) = StandardOperatorSpecification(; pattern = OperatorPattern(;
+            integrators = (integrator,), algebraic_couplings = (coupling,)))
+        spec = coupled(integrator)
         n = ndofs(dh)
         u = 0.2 .* sin.(0.7 .* (1:n))
         u[pdof] = 0.35
@@ -343,7 +346,7 @@ else
         # ... and what the volumetric KERNEL is handed is that same system, on
         # every call of a linearization sweep (the AD passes included).
         probe = CellWidthProbe(integrator)
-        opw = setup_operator(AssemblyStrategy(FullAssembly(spec), SequentialScheduling(), SequentialCPUDevice()),
+        opw = setup_operator(AssemblyStrategy(FullAssembly(coupled(probe)), SequentialScheduling(), SequentialCPUDevice()),
                              probe, dh)
         rw = zeros(n)
         update_linearization!(opw, rw, u, nothing)
@@ -355,7 +358,8 @@ else
 
         # The cell coupling above adds nothing an entry needs: the same numbers
         # with the tying facets' coupling alone.
-        narrow = StandardOperatorSpecification(; algebraic_couplings = (testbed.facet_coupling,))
+        narrow = StandardOperatorSpecification(; pattern = OperatorPattern(;
+            integrators = (integrator,), algebraic_couplings = (testbed.facet_coupling,)))
         opn = setup_operator(AssemblyStrategy(FullAssembly(narrow), SequentialScheduling(), SequentialCPUDevice()),
                              integrator, dh)
         rn = zeros(n)
@@ -388,7 +392,8 @@ else
         ch = ConstraintHandler(dh)
         add!(ch, AffineConstraint(last(celldofs(dh, 3)), [first(celldofs(dh, 1)) => 1.0], 0.0))
         close!(ch)
-        opc = setup_operator(AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; constraint_handler = ch)),
+        constrained = OperatorPattern(; integrators = (integrator,), constraint_handler = ch)
+        opc = setup_operator(AssemblyStrategy(FullAssembly(StandardOperatorSpecification(; pattern = constrained)),
                                               SequentialScheduling(), SequentialCPUDevice()), integrator, dh)
         reference = allocate_matrix(dh, ch; algebraic_couplings = (testbed.facet_coupling,))
         @test first(celldofs(dh, 1)) in rowvals(reference)[nzrange(reference, pdof)]
@@ -716,7 +721,7 @@ end
     # ∂F/∂u of the spring and ∂F/∂v of the dashpot, each assembled on its own.
     sop = setup_operator(strategy, spring, dh; slots = (:u, :v))
     dop = setup_operator(strategy, dashpot, dh; slots = (:u, :v))
-    Kf = FerriteOperators.create_system_matrix(sop.engine)
+    Kf = FerriteOperators.create_system_matrix(sop.engine, sop.integrator)
     Df = share_pattern(Kf)
     assemble_slot_jacobian!(Kf, sop, JacobianKind{:u}(), states, nothing, ctx)
     assemble_slot_jacobian!(Df, dop, JacobianKind{:v}(), states, nothing, ctx)

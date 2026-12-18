@@ -45,7 +45,7 @@ using Test
     dg_op = setup_operator(
         AssemblyStrategy(SequentialCPUDevice();
             form = FullAssembly(StandardOperatorSpecification(;
-                sparsity_entries = interior_facet_entries!))),
+                pattern = OperatorPattern(; entries = interior_facet_entries!)))),
         SIPGDiffusionIntegrator(1.0, 4.0, QuadratureRuleCollection(2),
                                 FerriteOperators.FacetQuadratureRuleCollection(2), :u),
         dg_dh,

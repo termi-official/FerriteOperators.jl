@@ -26,7 +26,7 @@ needs one declaration on top of that, because an interior-facet coupling is not
 in the `DofHandler`'s cell pattern:
 
 ```julia
-spec = StandardOperatorSpecification(; sparsity_entries = interior_facet_entries!)
+spec = StandardOperatorSpecification(; pattern = OperatorPattern(; entries = interior_facet_entries!))
 ```
 
 **The action contract.** Under `storage = `[`BlockRowAssembly`](@ref) the element's

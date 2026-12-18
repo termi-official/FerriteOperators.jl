@@ -12,7 +12,7 @@ include(joinpath(@__DIR__, "..", "custom_iterator_family.jl"))
     reference = reference_matrix(tb.dh, tb.prs, n)
 
     @testset "assembling arm: FullAssembly -> CuSparseMatrixCSC" begin
-        spec = StandardOperatorSpecification(; sparsity_entries = pair_sparsity(tb.prs),
+        spec = StandardOperatorSpecification(; pattern = OperatorPattern(; entries = pair_sparsity(tb.prs)),
             matrix_type = CuSparseMatrixCSC{Float64, Int32})
         op = setup_operator(
             AssemblyStrategy(device; form = FullAssembly(spec), scheduling = ColoredScheduling()),
